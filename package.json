@@ -14,6 +14,7 @@
     "test:peerserver": "node scripts/test-peerserver.mjs",
     "test:peer-host-ui": "node scripts/test-peer-host-ui.mjs",
     "test:join": "node scripts/test-join.mjs",
+    "test:join-deferred-mic": "node scripts/test-join-deferred-mic.mjs",
     "test:lobby": "node scripts/test-lobby.mjs",
     "test:pairing": "node scripts/test-pairing.mjs"
   },

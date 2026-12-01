@@ -24,6 +24,21 @@ export const CLOUD_PEER_DEFAULTS = Object.freeze({
 });
 
 /**
+ * Default ICE — STUN + PeerJS public TURN (same as PeerJS cloud defaults).
+ * STUN-only fails on many cellular / symmetric-NAT paths (common on mobile).
+ * Override via toPeerJsOptions(config, { iceServers }).
+ */
+export const DEFAULT_ICE_SERVERS = Object.freeze([
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  {
+    urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+    username: 'peerjs',
+    credential: 'peerjsp',
+  },
+]);
+
+/**
  * @typedef {object} PeerConfig
  * @property {string} host
  * @property {number} port
@@ -224,10 +239,7 @@ export function resolvePeerConfig(opts = {}) {
  * @param {object} [ice]
  */
 export function toPeerJsOptions(config, ice) {
-  const iceServers = ice?.iceServers || [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ];
+  const iceServers = ice?.iceServers || [...DEFAULT_ICE_SERVERS];
   return {
     host: config.host,
     port: config.port,
@@ -235,7 +247,10 @@ export function toPeerJsOptions(config, ice) {
     secure: config.secure,
     key: config.key || 'peerjs',
     debug: config.debug ?? 1,
-    config: { iceServers },
+    config: {
+      iceServers,
+      sdpSemantics: 'unified-plan',
+    },
   };
 }
 
