@@ -28,7 +28,7 @@ Ausführlich: [`START.md`](./START.md)
 | **Nach der Session** | Neuen Code erzeugen (**Neu**) oder neu anfragen. |
 | **Raumcode-Zufall** | `crypto.getRandomValues` über gemeinsamen Helper [`room-code.js`](./room-code.js) (`generateRoomCode`) — 6 Zeichen aus eindeutigem Alphabet, kein Wortlisten-Zyklus. Eindeutigkeit ist birthday-bound (kein used-codes-DB; absichtlich serverless). |
 | **Verschlüsselung** | Sprache läuft **Ende-zu-Ende** über WebRTC **DTLS-SRTP** (Peer-to-Peer). Signaling (PeerJS) sieht nur SDP/ICE und Anwesenheit — keinen Sprachinhalt. |
-| **Keine Secrets im Client** | Keine API-Keys; öffentliche STUN + PeerJS-Cloud. |
+| **Keine Secrets im Client** | Keine API-Keys; öffentliche STUN/TURN (PeerJS) + PeerJS-Cloud. |
 
 ---
 
@@ -72,9 +72,12 @@ npm install
 npm test              # room-code + peer-config
 npm run test:peerserver   # nach: cd peerserver && npm install
 npm run test:join
+npm run test:join-deferred-mic
 npm run test:lobby
 npm run test:pairing
 ```
+
+Geräte-/Browser-Matrix (manuell): [`docs/speek-device-browser-matrix.md`](./docs/speek-device-browser-matrix.md).
 
 ---
 
@@ -105,7 +108,7 @@ Alternative: GitHub Pages / Cloudflare Pages / Netlify (static). Signaling bleib
 
 - PeerJS-Cloud und öffentliche STUN sind **kostenlos**, aber Drittanbieter — bei Ausfall kurz warten oder Code neu versuchen (Demo-Pfad).
 - **LAN-Pfad:** PeerServer muss laufen; Gast-WLAN mit Client-Isolation oft problematisch; außerhalb des LANs kein Signaling.
-- Harte NATs ohne TURN: Verbindung kann scheitern (selten zwischen Handy-LTE und Heimnetz) — betrifft vor allem Cloud-Pfad.
+- Harte NATs: Default-ICE enthält PeerJS-TURN; Extremfälle (VPN/Carrier) können trotzdem scheitern — erneut versuchen oder LAN-PeerServer.
 - Mesh skaliert für kleine Gruppen (~2–6), nicht für große Konferenzen.
 
 ---

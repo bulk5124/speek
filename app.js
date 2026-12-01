@@ -59,6 +59,8 @@ const els = {
   leaveRoomBtn: $('leaveRoomBtn'),
   talkHint: $('talkHint'),
   sessionGuide: $('sessionGuide'),
+  audioUnlock: $('audioUnlock'),
+  audioUnlockBtn: $('audioUnlockBtn'),
   pairHint: $('pairHint'),
   pairModal: $('pairModal'),
   pairModalBackdrop: $('pairModalBackdrop'),
@@ -117,6 +119,8 @@ const state = {
   activePeerId: null,
   pttDown: false,
   destroyed: false,
+  /** Mic/getUserMedia deferred until a user gesture (iOS Safari). */
+  micPending: false,
 };
 
 /** @type {ReturnType<typeof createPairingController>|null} */
@@ -276,8 +280,66 @@ function isSecureEnough() {
   return window.isSecureContext;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** @type {AudioContext|null} */
+let audioCtx = null;
+let audioUnlocked = false;
+let visibilityBound = false;
+
+function showAudioUnlock(reason = '') {
+  if (!els.audioUnlock) return;
+  els.audioUnlock.classList.remove('hidden');
+  const label = els.audioUnlock.querySelector('.audio-unlock-copy');
+  if (label) {
+    label.textContent =
+      reason ||
+      'Einmal tippen, um Mikrofon und Lautsprecher freizugeben (nötig auf iPhone/iPad).';
+  }
+}
+
+function hideAudioUnlock() {
+  els.audioUnlock?.classList.add('hidden');
+}
+
+/**
+ * Unlock autoplay + AudioContext on a user gesture (iOS/Safari).
+ * Safe to call repeatedly.
+ */
+async function unlockAudioPlayback() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+    }
+  } catch {
+    /* ignore */
+  }
+  for (const audio of state.audios.values()) {
+    try {
+      audio.muted = false;
+      // eslint-disable-next-line no-await-in-loop
+      await audio.play();
+    } catch {
+      /* still blocked — banner stays */
+    }
+  }
+  audioUnlocked = true;
+}
+
 async function ensureMic() {
-  if (state.localStream) return state.localStream;
+  if (state.localStream) {
+    state.micPending = false;
+    hideAudioUnlock();
+    return state.localStream;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('getUserMedia nicht verfügbar');
+  }
+  await unlockAudioPlayback();
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
       echoCancellation: true,
@@ -290,10 +352,82 @@ async function ensureMic() {
   track.enabled = false;
   state.localStream = stream;
   state.localTrack = track;
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) setPtt(false);
-  });
+  state.micPending = false;
+  hideAudioUnlock();
+  if (!visibilityBound) {
+    visibilityBound = true;
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
   return stream;
+}
+
+/** Try mic; on failure mark pending and show unlock UI (do not fail room join). */
+async function ensureMicOptional() {
+  if (state.localStream) {
+    state.micPending = false;
+    return state.localStream;
+  }
+  // Mark pending before the async permission call so UI/tests don't race.
+  state.micPending = true;
+  try {
+    return await ensureMic();
+  } catch (err) {
+    console.warn('Mic deferred until gesture', err);
+    state.micPending = true;
+    showAudioUnlock(
+      'Raum verbunden — tippe hier (oder Partner/PTT), um Mikrofon und Audio freizugeben.'
+    );
+    return null;
+  }
+}
+
+async function unlockMediaFromGesture() {
+  await unlockAudioPlayback();
+  try {
+    await ensureMic();
+  } catch (err) {
+    showAudioUnlock(`Mikrofon: ${err.message || err}`);
+    throw err;
+  }
+  // Rebuild media after late mic unlock (answered earlier with empty stream).
+  const reopenIds =
+    state.mode === 'one' && state.activePeerId
+      ? [state.activePeerId]
+      : state.mode === 'group'
+        ? [...state.peers.keys()]
+        : [...state.mediaCalls.keys()];
+  for (const id of reopenIds) {
+    teardownMedia(id);
+  }
+  if (state.mode === 'group') {
+    for (const id of state.peers.keys()) {
+      void maybeCall(id);
+    }
+  } else if (state.activePeerId && state.peer && state.localStream) {
+    const call = state.peer.call(state.activePeerId, state.localStream, {
+      metadata: { from: state.selfId, name: state.displayName },
+    });
+    wireCall(call, state.activePeerId);
+  }
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    setPtt(false);
+    return;
+  }
+  // Mobile: resume PeerJS + audio after app switch (do not destroy on background).
+  void unlockAudioPlayback();
+  try {
+    if (lobby.peer?.disconnected) lobby.peer.reconnect();
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (state.peer?.disconnected) state.peer.reconnect();
+  } catch {
+    /* ignore */
+  }
 }
 
 function selfMeta() {
@@ -440,19 +574,40 @@ async function connectLobbyPeer(peerId) {
   }
 
   if (existing) {
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('Peer-Verbindung Timeout')), 10000);
-      existing.on('open', () => {
-        clearTimeout(t);
-        resolve();
-      });
-      existing.on('error', (e) => {
-        clearTimeout(t);
-        reject(e);
-      });
-    });
-    pairing?.wireConn(existing);
-    return existing;
+    // Half-open / dead DataConnection (common after iOS background) — drop and reopen.
+    const dead = existing.open === false;
+    if (dead) {
+      try {
+        existing.close();
+      } catch {
+        /* ignore */
+      }
+      lobby.dataCons.delete(peerId);
+    } else {
+      try {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('Peer-Verbindung Timeout')), 10000);
+          existing.on('open', () => {
+            clearTimeout(t);
+            resolve();
+          });
+          existing.on('error', (e) => {
+            clearTimeout(t);
+            reject(e);
+          });
+        });
+        pairing?.wireConn(existing);
+        return existing;
+      } catch (err) {
+        try {
+          existing.close();
+        } catch {
+          /* ignore */
+        }
+        lobby.dataCons.delete(peerId);
+        console.warn('Lobby DataConnection reopen failed, retrying', err);
+      }
+    }
   }
 
   const conn = lobby.peer.connect(peerId, { reliable: true });
@@ -706,7 +861,12 @@ async function maybeCall(peerId) {
   if (state.mediaCalls.has(peerId)) return;
   // Only initiator with lower id places the call (glare avoidance).
   if (state.selfId > peerId) return;
-  await ensureMic();
+  if (!state.localStream) {
+    // Wait for mic unlock gesture — do not call getUserMedia from signaling path (iOS).
+    state.micPending = true;
+    showAudioUnlock();
+    return;
+  }
   const call = state.peer.call(peerId, state.localStream, {
     metadata: { from: state.selfId, name: state.displayName },
   });
@@ -724,13 +884,20 @@ function wireCall(call, peerId) {
       audio.autoplay = true;
       audio.playsInline = true;
       audio.setAttribute('playsinline', '');
+      audio.setAttribute('webkit-playsinline', '');
+      // Keep in DOM for iOS; muted until unlock then unmute.
+      audio.muted = !audioUnlocked;
       document.body.appendChild(audio);
       state.audios.set(peerId, audio);
     }
     audio.srcObject = remoteStream;
-    audio.play().catch(() => {
-      els.talkHint.textContent = 'Einmal tippen für Audio.';
-    });
+    const play = () =>
+      audio.play().catch(() => {
+        showAudioUnlock('Einmal tippen für Audio (Browser-Autoplay).');
+        if (els.talkHint) els.talkHint.textContent = 'Einmal tippen für Audio.';
+      });
+    play();
+    void unlockAudioPlayback().then(play);
   });
 
   call.on('close', () => {
@@ -750,19 +917,24 @@ function wireCall(call, peerId) {
 
 function answerIncoming(call) {
   const peerId = call.peer;
-  ensureMic()
-    .then(() => {
-      call.answer(state.localStream);
-      wireCall(call, peerId);
-    })
-    .catch((err) => {
-      console.error(err);
-      try {
-        call.close();
-      } catch {
-        /* ignore */
-      }
-    });
+  // Answer immediately so the call is not dropped while waiting for iOS mic gesture.
+  const outbound = state.localStream || new MediaStream();
+  try {
+    call.answer(outbound);
+    wireCall(call, peerId);
+  } catch (err) {
+    console.error(err);
+    try {
+      call.close();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  if (!state.localStream) {
+    state.micPending = true;
+    showAudioUnlock();
+  }
 }
 
 function renderPeers() {
@@ -895,7 +1067,7 @@ async function selectPeer(peerId) {
   renderPeers();
 
   try {
-    await ensureMic();
+    await unlockMediaFromGesture();
     if (!state.mediaCalls.has(peerId)) {
       // Force call regardless of id order for intentional 1:1 pick.
       if (state.selfId < peerId || !state.mediaCalls.has(peerId)) {
@@ -943,6 +1115,12 @@ function emitPttState(active) {
 }
 
 function setPtt(down) {
+  if (down && !state.localTrack) {
+    void unlockMediaFromGesture()
+      .then(() => setPtt(true))
+      .catch(() => {});
+    return;
+  }
   if (!state.localTrack) return;
   if (state.mode === 'one' && !state.activePeerId && down) return;
   if (state.mode === 'group' && state.peers.size === 0 && down) return;
@@ -955,21 +1133,28 @@ function setPtt(down) {
   emitPttState(down);
 
   if (down) {
+    void unlockAudioPlayback();
     const targets =
       state.mode === 'one' && state.activePeerId
         ? [state.activePeerId]
         : [...state.mediaCalls.keys()];
     for (const id of targets) {
       const audio = state.audios.get(id);
-      if (audio) audio.play().catch(() => {});
+      if (audio) {
+        audio.muted = false;
+        audio.play().catch(() => {});
+      }
     }
   }
 }
 
 function bindPtt() {
   const btn = els.pttBtn;
+  let activePointer = null;
   const onDown = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
+    activePointer = e.pointerId;
     try {
       btn.setPointerCapture(e.pointerId);
     } catch {
@@ -978,13 +1163,28 @@ function bindPtt() {
     setPtt(true);
   };
   const onUp = (e) => {
+    if (activePointer != null && e.pointerId !== activePointer) return;
     e.preventDefault();
+    activePointer = null;
     setPtt(false);
   };
   btn.addEventListener('pointerdown', onDown);
   btn.addEventListener('pointerup', onUp);
   btn.addEventListener('pointercancel', onUp);
-  btn.addEventListener('lostpointercapture', () => setPtt(false));
+  btn.addEventListener('lostpointercapture', () => {
+    activePointer = null;
+    setPtt(false);
+  });
+  // Extra touch safety for older WebKit that drops pointerup outside the button.
+  btn.addEventListener(
+    'touchend',
+    (e) => {
+      e.preventDefault();
+      activePointer = null;
+      setPtt(false);
+    },
+    { passive: false }
+  );
 
   window.addEventListener('keydown', (e) => {
     if (e.code !== 'Space' || e.repeat) return;
@@ -1044,52 +1244,104 @@ function setEnterLobbyBtn(label, disabled = false) {
   els.enterLobbyBtn.textContent = label;
 }
 
-async function createAsHostOrGuest(roomCode) {
-  const hostId = hostPeerId(roomCode);
-  state.hostId = hostId;
-
-  // Try claim host id
+async function claimRoomHost(hostId) {
   const hostTry = new Peer(hostId, PEER_OPTS);
   try {
-    const id = await waitPeerOpen(hostTry);
+    const id = await waitPeerOpen(hostTry, 10000);
     state.peer = hostTry;
     state.selfId = id;
     state.isHost = true;
-    return;
+    return true;
   } catch (err) {
-    try {
-      hostTry.destroy();
-    } catch {
-      /* ignore */
+    destroyPeerQuiet(hostTry);
+    if (
+      err &&
+      err.type &&
+      err.type !== 'unavailable-id' &&
+      err.type !== 'peer-unavailable' &&
+      err.type !== 'timeout'
+    ) {
+      console.warn('Room host claim failed, joining as guest', err.type || err);
     }
-    if (!err || (err.type !== 'unavailable-id' && err.type !== 'peer-unavailable')) {
-      // unavailable-id is expected when room exists; other errors may still allow guest join
-      if (err && err.type && err.type !== 'unavailable-id') {
-        console.warn('Host claim failed, joining as guest', err.type || err);
-      }
-    }
+    return false;
   }
+}
 
-  const guest = new Peer(PEER_OPTS);
-  const id = await waitPeerOpen(guest);
-  state.peer = guest;
-  state.selfId = id;
-  state.isHost = false;
-
+function connectDataToHost(guest, hostId) {
   const conn = guest.connect(hostId, { reliable: true });
   attachDataConn(conn, hostId);
-
-  await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const t = setTimeout(() => reject(new Error('Host nicht erreichbar.')), 12000);
     conn.on('open', () => {
       clearTimeout(t);
-      resolve();
+      resolve(conn);
     });
     conn.on('error', (e) => {
       clearTimeout(t);
       reject(e);
     });
   });
+}
+
+/**
+ * @param {string} roomCode
+ * @param {{ forceGuest?: boolean, preferHost?: boolean, guestRetries?: number }} [opts]
+ */
+async function createAsHostOrGuest(roomCode, opts = {}) {
+  const hostId = hostPeerId(roomCode);
+  state.hostId = hostId;
+  const guestRetries = opts.guestRetries ?? 6;
+
+  if (!opts.forceGuest) {
+    if (await claimRoomHost(hostId)) return;
+    // Pairing approver: brief retry so we win the host id before requester joins.
+    if (opts.preferHost) {
+      await sleep(350);
+      if (await claimRoomHost(hostId)) return;
+    }
+  } else {
+    // Requester: give approver time to claim host (avoids dual-host race on iOS).
+    await sleep(700);
+  }
+
+  const guest = new Peer(PEER_OPTS);
+  try {
+    const id = await waitPeerOpen(guest, 10000);
+    state.peer = guest;
+    state.selfId = id;
+    state.isHost = false;
+
+    let lastErr = null;
+    for (let i = 0; i < guestRetries; i++) {
+      try {
+        await connectDataToHost(guest, hostId);
+        return;
+      } catch (err) {
+        lastErr = err;
+        // Drop half-open map entry before retry.
+        const stale = state.dataCons.get(hostId);
+        if (stale) {
+          try {
+            stale.close();
+          } catch {
+            /* ignore */
+          }
+          state.dataCons.delete(hostId);
+        }
+        await sleep(500 + i * 250);
+      }
+    }
+    throw lastErr || new Error('Host nicht erreichbar.');
+  } catch (err) {
+    destroyPeerQuiet(guest);
+    state.peer = null;
+    state.selfId = null;
+    state.isHost = false;
+    state.dataCons.clear();
+    // Manual join: reclaim empty/zombie room. Paired requester must not steal host.
+    if (!opts.forceGuest && (await claimRoomHost(hostId))) return;
+    throw err;
+  }
 }
 
 async function claimLobbyHost(hostId) {
@@ -1310,7 +1562,10 @@ async function enterLobby() {
   }
 }
 
-async function join() {
+/**
+ * @param {{ forceGuest?: boolean, preferHost?: boolean, deferMic?: boolean }} [opts]
+ */
+async function join(opts = {}) {
   if (!isSecureEnough()) {
     els.joinHint.textContent = 'Mikrofon braucht HTTPS (oder localhost).';
     els.joinHint.classList.add('warn');
@@ -1353,9 +1608,14 @@ async function join() {
   els.joinHint.textContent = '';
 
   try {
-    await ensureMic();
-    await createAsHostOrGuest(roomCode);
+    // Presence first, mic second: getUserMedia must not delay/block host claim
+    // (pair-approve path has no gesture on the requester; mic prompt must not race host id).
+    await createAsHostOrGuest(roomCode, {
+      forceGuest: !!opts.forceGuest,
+      preferHost: !!opts.preferHost,
+    });
     wirePeerEvents();
+    await ensureMicOptional();
 
     els.youName.textContent = name;
     els.roomLabel.textContent = roomCode;
@@ -1375,6 +1635,8 @@ async function join() {
       els.leaveTalkBtn.classList.add('hidden');
       els.talkTarget.textContent = 'Gruppe';
     }
+
+    if (state.micPending) showAudioUnlock();
 
     setLobbyBusy(true);
     renderPeers();
@@ -1414,6 +1676,8 @@ function cleanupSession() {
   state.isHost = false;
   state.activePeerId = null;
   state.destroyed = false;
+  state.micPending = false;
+  hideAudioUnlock();
 
   if (state.localStream) {
     for (const t of state.localStream.getTracks()) t.stop();
@@ -1474,7 +1738,7 @@ function leaveRoom() {
 }
 
 /** Auto-join after pair-approve (always 1:1, short-lived code). Keeps lobby session (busy). */
-async function joinWithPairedCode({ roomCode, expiresAt, peerName }) {
+async function joinWithPairedCode({ roomCode, expiresAt, peerName, role }) {
   const code = normalizeRoom(roomCode);
   els.roomInput.value = code;
   state.roomExpiresAt = expiresAt || Date.now() + PAIR_TTL_MS;
@@ -1486,7 +1750,13 @@ async function joinWithPairedCode({ roomCode, expiresAt, peerName }) {
     ? `Gepaart mit ${peerName} — trete dem 1:1-Raum bei…`
     : 'Gepaarter Code — trete dem 1:1-Raum bei…';
   if (els.roomJoinDetails) els.roomJoinDetails.open = true;
-  await join();
+  // Approver = room host; requester = force guest after short delay (fixes iOS↔iOS race).
+  // deferMic: requester join is triggered by DataConnection, not a user gesture.
+  await join({
+    preferHost: role === 'approver',
+    forceGuest: role === 'requester',
+    deferMic: true,
+  });
 }
 
 function initPairing() {
@@ -1561,14 +1831,24 @@ function boot() {
     els.lobbyJoinHint.classList.add('warn');
   }
 
-  // Release PeerJS hub id on tab close so the next visitor can claim speeklobbydefault.
-  window.addEventListener('pagehide', () => {
+  // Do NOT destroy peers on pagehide — iOS Safari fires it when backgrounding,
+  // which previously dropped lobby/room mid-pair. Release ids on real unload only.
+  window.addEventListener('beforeunload', () => {
     destroyPeerQuiet(lobby.peer);
     destroyPeerQuiet(state.peer);
   });
+  if (!visibilityBound) {
+    visibilityBound = true;
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
 
   bindPtt();
   initPairing();
+  els.audioUnlockBtn?.addEventListener('click', () => {
+    void unlockMediaFromGesture().catch((err) => {
+      console.warn(err);
+    });
+  });
   // Neu always draws a fresh CSPRNG code (shared helper — pairing can call the same).
   els.genRoomBtn.addEventListener('click', () => {
     els.roomInput.value = generateRoomCode();
@@ -1631,12 +1911,15 @@ function boot() {
       spaceId: lobby.spaceId || null,
       lobbyId: SHARED_LOBBY_ID,
       lobbyPeers: lobbyApi.getPeers(),
+      micPending: !!state.micPending,
+      hasLocalStream: !!state.localStream,
       peerHost: PEER_OPTS.host,
       peerPort: PEER_OPTS.port,
       peerPath: PEER_OPTS.path,
       peerSecure: PEER_OPTS.secure,
       peerSource: PEER_SOURCE,
       peerLabel: peerConfigLabel(peerResolved.config),
+      iceServerCount: PEER_OPTS.config?.iceServers?.length || 0,
     }),
     normalizeRoom,
     hostPeerId,

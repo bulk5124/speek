@@ -135,15 +135,31 @@ async function main() {
       null,
       { timeout: 20000 }
     );
+    await pageB.waitForFunction(
+      () => (window.__speek.getState().peers || []).some((p) => p.name === 'Alice'),
+      null,
+      { timeout: 20000 }
+    );
 
     const afterA = await pageA.evaluate(() => window.__speek.getState());
     const afterB = await pageB.evaluate(() => window.__speek.getState());
+
+    const hosts = [afterA, afterB].filter((s) => s.isHost);
+    if (hosts.length !== 1) {
+      throw new Error(`Expected exactly one room host after pairing, got ${hosts.length}`);
+    }
+    if (!(afterA.iceServerCount >= 3)) {
+      throw new Error(`Expected TURN-capable ICE list, iceServerCount=${afterA.iceServerCount}`);
+    }
+
     console.log('PASS: pairing → shared safe room', {
       room: finalA.roomCode,
       expiresAt: finalA.roomExpiresAt,
       A_peers: afterA.peers,
       B_peers: afterB.peers,
+      host: afterA.isHost ? 'A' : 'B',
       lobbyStillUp: !!(finalA.lobbyConnected && finalB.lobbyConnected),
+      iceServerCount: afterA.iceServerCount,
     });
   } finally {
     await browser.close();

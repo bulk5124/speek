@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import {
   CLOUD_PEER_DEFAULTS,
+  DEFAULT_ICE_SERVERS,
   PEER_STORAGE_KEY,
   normalizePeerConfig,
   parseBool,
@@ -98,6 +99,21 @@ assert.equal(inline.source, 'inline');
 const opts = toPeerJsOptions(query.config);
 assert.equal(opts.host, '192.168.1.20');
 assert.ok(opts.config.iceServers.length >= 1);
+assert.equal(opts.config.iceServers.length, DEFAULT_ICE_SERVERS.length);
+assert.ok(
+  opts.config.iceServers.some(
+    (s) =>
+      (Array.isArray(s.urls) && s.urls.some((u) => String(u).startsWith('turn:'))) ||
+      String(s.urls || '').startsWith('turn:'),
+  ),
+  'default ICE must include PeerJS TURN for cellular / hard NAT',
+);
+assert.equal(opts.config.sdpSemantics, 'unified-plan');
 assert.match(peerConfigLabel(query.config), /^ws:\/\/192\.168\.1\.20:9000\/peerjs$/);
+
+const customIce = toPeerJsOptions(query.config, {
+  iceServers: [{ urls: 'stun:stun.example.test:19302' }],
+});
+assert.equal(customIce.config.iceServers.length, 1);
 
 console.log('ok — peer-config');

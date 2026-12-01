@@ -93,6 +93,34 @@ export function createPairingController(opts) {
     els.pairModalBackdrop?.classList.remove('hidden');
   }
 
+  async function sendJson(conn, payload) {
+    if (!conn) throw new Error('Keine Peer-Verbindung');
+    const raw = JSON.stringify(payload);
+    if (!conn.open) {
+      // iOS Safari: DataConnection may still be negotiating when approve fires.
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('Peer-Verbindung Timeout')), 10000);
+        const onOpen = () => {
+          clearTimeout(t);
+          cleanup();
+          resolve();
+        };
+        const onError = (err) => {
+          clearTimeout(t);
+          cleanup();
+          reject(err);
+        };
+        const cleanup = () => {
+          conn.off?.('open', onOpen);
+          conn.off?.('error', onError);
+        };
+        conn.on('open', onOpen);
+        conn.on('error', onError);
+      });
+    }
+    conn.send(raw);
+  }
+
   function wireConn(conn) {
     if (!conn || wired.has(conn)) return;
     wired.set(conn, true);
@@ -164,14 +192,12 @@ export function createPairingController(opts) {
       wireConn(conn);
       const rid = requestId();
       pending.set(rid, { peerId, name: peerName || 'Peer', role: 'out', conn });
-      conn.send(
-        JSON.stringify({
-          type: 'pair-request',
-          requestId: rid,
-          from: self,
-          ts: Date.now(),
-        })
-      );
+      await sendJson(conn, {
+        type: 'pair-request',
+        requestId: rid,
+        from: self,
+        ts: Date.now(),
+      });
       setPairHint(`Warte auf Freigabe von ${peerName || 'Peer'}…`);
     } catch (err) {
       busy = false;
@@ -200,8 +226,9 @@ export function createPairingController(opts) {
     try {
       let conn = entry.conn;
       if (!conn?.open) conn = await connectPeer(entry.peerId);
+      entry.conn = conn;
       wireConn(conn);
-      conn.send(JSON.stringify(payload));
+      await sendJson(conn, payload);
     } catch (err) {
       setPairHint(`Freigabe senden fehlgeschlagen: ${err.message || err}`, true);
       return;
@@ -210,6 +237,7 @@ export function createPairingController(opts) {
     hideIncoming();
     setPairHint(`Raumcode ${roomCode} · gültig bis ${formatExpiry(expiresAt)}`);
     busy = false;
+    // Approver joins first as room host so requester can force-guest.
     await onApprovedJoin({
       roomCode,
       expiresAt,
@@ -225,18 +253,12 @@ export function createPairingController(opts) {
       return;
     }
     const entry = pending.get(rid);
-    if (entry?.conn?.open) {
-      try {
-        entry.conn.send(
-          JSON.stringify({
-            type: 'pair-deny',
-            requestId: rid,
-            from: getSelfMeta(),
-          })
-        );
-      } catch {
-        /* ignore */
-      }
+    if (entry?.conn) {
+      void sendJson(entry.conn, {
+        type: 'pair-deny',
+        requestId: rid,
+        from: getSelfMeta(),
+      }).catch(() => {});
     }
     pending.delete(rid);
     hideIncoming();
