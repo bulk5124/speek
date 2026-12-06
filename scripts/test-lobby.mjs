@@ -53,9 +53,19 @@ async function enterLobbyAs(page, name) {
   }
   await page.fill('#nameInput', name);
   await page.click('#enterLobbyBtn');
-  await page.waitForFunction(() => window.__speek?.lobby?.isConnected?.() === true, null, {
-    timeout: 45000,
-  });
+  // Wait for finished join (not mere Peer open) + UI left Verbinde….
+  await page.waitForFunction(
+    () => {
+      const connected = window.__speek?.lobby?.isConnected?.() === true;
+      const btn = document.getElementById('enterLobbyBtn');
+      const joining = window.__speek?.getState?.()?.lobbyJoining === true;
+      const connecting = /verbinde/i.test(btn?.textContent || '');
+      const panelOpen = !document.getElementById('lobbyPanel')?.classList.contains('hidden');
+      return connected && !joining && !connecting && panelOpen;
+    },
+    null,
+    { timeout: 45000 }
+  );
 }
 
 async function waitForPeerNames(page, names, timeout = 30000) {

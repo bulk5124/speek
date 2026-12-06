@@ -140,12 +140,17 @@ const lobby = {
   dataCons: new Map(),
   heartbeatTimer: null,
   destroyed: false,
+  /** True while enterLobby is in flight (blocks re-entry / stuck Verbinde). */
+  joining: false,
   /** @type {'online'|'busy'} */
   status: 'online',
 };
 
 /** Peer instance that already has lobby PeerJS listeners (avoid duplicates). */
 let lobbyEventsPeer = null;
+
+/** Bumps on each enterLobby / abort so late PeerJS callbacks cannot win the UI. */
+let lobbyJoinEpoch = 0;
 
 /** @type {Map<string, Set<Function>>} */
 const lobbyListeners = new Map();
@@ -1216,11 +1221,17 @@ function destroyPeerQuiet(peer) {
   }
 }
 
-/** Peer open / connect budgets — generous for mobile Safari/Chrome + cloud PeerJS. */
-const PEER_OPEN_MS = 15000;
-const LOBBY_HOST_CLAIM_MS = 6000;
-const LOBBY_GUEST_CONNECT_MS = 14000;
-const LOBBY_GUEST_RETRIES = 8;
+/**
+ * Peer open / connect budgets.
+ * Hard ENTER_LOBBY_BUDGET_MS caps the whole join so mobile never sits forever on „Verbinde…“.
+ * Per-step budgets stay short; users retry via „Erneut versuchen“ on PeerJS cloud flake.
+ */
+const PEER_OPEN_MS = 10000;
+const LOBBY_HOST_CLAIM_MS = 4500;
+const LOBBY_GUEST_CONNECT_MS = 7000;
+const LOBBY_GUEST_RETRIES = 3;
+/** Wall-clock cap for enterLobby — always Online or fail with retry (never infinite Verbinde). */
+const ENTER_LOBBY_BUDGET_MS = 28000;
 
 function isIdUnavailableError(err) {
   const t = err?.type || '';
@@ -1230,7 +1241,10 @@ function isIdUnavailableError(err) {
 function lobbyJoinError(err) {
   const t = err?.type || '';
   const msg = String(err?.message || err || '');
-  if (t === 'timeout' || /timeout/i.test(msg)) {
+  if (t === 'aborted') {
+    return new Error('Lobby verbinden abgebrochen. Bitte erneut tippen.');
+  }
+  if (t === 'timeout' || /timeout/i.test(msg) || /budget/i.test(msg)) {
     return new Error(
       'Lobby verbinden fehlgeschlagen (PeerJS Timeout). Bitte erneut tippen — auf dem Handy oft beim 2. Versuch.'
     );
@@ -1248,13 +1262,47 @@ function lobbyJoinError(err) {
     : new Error('Lobby verbinden fehlgeschlagen. Bitte erneut tippen.');
 }
 
+function lobbyBudgetError() {
+  const err = new Error('PeerJS Timeout — erneut versuchen.');
+  err.type = 'timeout';
+  return err;
+}
+
+function lobbyAbortError() {
+  const err = new Error('Lobby-Beitritt abgebrochen.');
+  err.type = 'aborted';
+  return err;
+}
+
+/** Clamp a step timeout to the remaining enterLobby wall-clock budget (never past deadline). */
+function msUntilDeadline(deadline, fallbackMs) {
+  if (deadline == null) return fallbackMs;
+  const left = deadline - Date.now();
+  if (left <= 0) return 0;
+  return Math.min(fallbackMs, left);
+}
+
+function assertLobbyJoinFresh(epoch, deadline) {
+  if (epoch != null && epoch !== lobbyJoinEpoch) throw lobbyAbortError();
+  if (deadline != null && Date.now() >= deadline) throw lobbyBudgetError();
+}
+
 /** Wait until PeerJS `open`, or reject on error / timeout (avoids stuck „Verbinde…“). */
 function waitPeerOpen(peer, timeoutMs = PEER_OPEN_MS) {
   return new Promise((resolve, reject) => {
+    if (!peer) {
+      reject(new Error('Peer fehlt.'));
+      return;
+    }
+    // PeerJS may have opened before the listener attaches (fast cloud / cached id).
+    if (peer.id && peer.open === true) {
+      resolve(peer.id);
+      return;
+    }
     let settled = false;
     let timer = null;
     const onOpen = (id) => {
-      finish(() => resolve(id));
+      finish(() => resolve(id || peer.id));
     };
     const onError = (err) => {
       finish(() => reject(err));
@@ -1263,15 +1311,18 @@ function waitPeerOpen(peer, timeoutMs = PEER_OPEN_MS) {
       if (settled) return;
       settled = true;
       if (timer != null) clearTimeout(timer);
-      peer.off('open', onOpen);
-      peer.off('error', onError);
+      try {
+        peer.off?.('open', onOpen);
+        peer.off?.('error', onError);
+      } catch {
+        /* ignore */
+      }
       fn();
     };
+    const ms = Math.max(1, timeoutMs | 0);
     timer = setTimeout(() => {
-      const err = new Error('PeerJS Timeout — erneut versuchen.');
-      err.type = 'timeout';
-      finish(() => reject(err));
-    }, timeoutMs);
+      finish(() => reject(lobbyBudgetError()));
+    }, ms);
     peer.on('open', onOpen);
     peer.on('error', onError);
   });
@@ -1382,10 +1433,20 @@ async function createAsHostOrGuest(roomCode, opts = {}) {
   }
 }
 
-async function claimLobbyHost(hostId, timeoutMs = LOBBY_HOST_CLAIM_MS) {
+/**
+ * @param {string} hostId
+ * @param {number} [timeoutMs]
+ * @param {{ deadline?: number, epoch?: number }} [opts]
+ */
+async function claimLobbyHost(hostId, timeoutMs = LOBBY_HOST_CLAIM_MS, opts = {}) {
+  assertLobbyJoinFresh(opts.epoch, opts.deadline);
+  const openMs = msUntilDeadline(opts.deadline, timeoutMs);
+  if (openMs <= 0) throw lobbyBudgetError();
+
   const hostTry = new Peer(hostId, PEER_OPTS);
   try {
-    const id = await waitPeerOpen(hostTry, timeoutMs);
+    const id = await waitPeerOpen(hostTry, openMs);
+    assertLobbyJoinFresh(opts.epoch, opts.deadline);
     lobby.peer = hostTry;
     lobby.selfId = id;
     lobby.isHost = true;
@@ -1394,7 +1455,13 @@ async function claimLobbyHost(hostId, timeoutMs = LOBBY_HOST_CLAIM_MS) {
     return true;
   } catch (err) {
     destroyPeerQuiet(hostTry);
-    if (err && !isIdUnavailableError(err) && err.type !== 'timeout') {
+    if (err?.type === 'aborted') throw err;
+    // Step timeout: fall through to guest/reclaim unless the wall-clock budget is spent.
+    if (err?.type === 'timeout') {
+      if (opts.deadline != null && Date.now() >= opts.deadline) throw err;
+      return false;
+    }
+    if (err && !isIdUnavailableError(err)) {
       console.warn('Lobby host claim failed, joining as guest', err.type || err);
     }
     return false;
@@ -1431,6 +1498,10 @@ function connectLobbyDataToHost(guest, hostId, timeoutMs = LOBBY_GUEST_CONNECT_M
   const conn = guest.connect(hostId, { reliable: true });
   attachLobbyDataConn(conn, hostId);
   return new Promise((resolve, reject) => {
+    if (conn.open) {
+      resolve(conn);
+      return;
+    }
     const t = setTimeout(() => {
       const err = new Error('Lobby-Host nicht erreichbar.');
       err.type = 'timeout';
@@ -1441,7 +1512,7 @@ function connectLobbyDataToHost(guest, hostId, timeoutMs = LOBBY_GUEST_CONNECT_M
       }
       lobby.dataCons.delete(hostId);
       reject(err);
-    }, timeoutMs);
+    }, Math.max(1, timeoutMs | 0));
     conn.on('open', () => {
       clearTimeout(t);
       resolve(conn);
@@ -1455,48 +1526,95 @@ function connectLobbyDataToHost(guest, hostId, timeoutMs = LOBBY_GUEST_CONNECT_M
 }
 
 /**
- * Shared lobby: first device claims hub id `speeklobbydefault`; others join as guests.
- * Guest path retries (mobile PeerJS / ICE flakes); reclaim only if hub looks gone.
+ * Try guest DataConnection to hub with short retries; respects enterLobby deadline.
+ * @returns {Promise<'ok'|'hub-missing'|'fail'>}
  */
-async function createLobbyHostOrGuest() {
+async function tryLobbyGuestConnect(guest, hostId, opts = {}) {
+  let lastErr = null;
+  for (let i = 0; i < LOBBY_GUEST_RETRIES; i++) {
+    assertLobbyJoinFresh(opts.epoch, opts.deadline);
+    const stepMs = msUntilDeadline(opts.deadline, LOBBY_GUEST_CONNECT_MS);
+    if (stepMs < 800) break;
+    try {
+      await connectLobbyDataToHost(guest, hostId, stepMs);
+      return { ok: true, lastErr: null };
+    } catch (err) {
+      lastErr = err;
+      if (isIdUnavailableError(err)) {
+        return { ok: false, hubMissing: true, lastErr };
+      }
+      await sleep(Math.min(350 + i * 200, msUntilDeadline(opts.deadline, 900)));
+    }
+  }
+  return { ok: false, hubMissing: false, lastErr };
+}
+
+/**
+ * Shared lobby: first device claims hub id `speeklobbydefault`; others join as guests.
+ * Always finishes within ENTER_LOBBY_BUDGET_MS (caller) — short guest retries, then reclaim,
+ * optional one short second guest pass if budget remains. Never hangs on Verbinde.
+ *
+ * @param {{ deadline?: number, epoch?: number }} [opts]
+ */
+async function createLobbyHostOrGuest(opts = {}) {
   const hostId = lobbyPeerId();
   lobby.hostId = hostId;
   lobby.spaceId = SHARED_LOBBY_ID;
 
-  // Fast host claim (unavailable-id usually arrives quickly when hub is taken).
-  if (await claimLobbyHost(hostId)) return;
+  assertLobbyJoinFresh(opts.epoch, opts.deadline);
 
+  // Fast host claim (unavailable-id usually arrives quickly when hub is taken).
+  if (await claimLobbyHost(hostId, LOBBY_HOST_CLAIM_MS, opts)) return;
+
+  assertLobbyJoinFresh(opts.epoch, opts.deadline);
   const guest = new Peer(PEER_OPTS);
   try {
-    const id = await waitPeerOpen(guest, PEER_OPEN_MS);
+    const openMs = msUntilDeadline(opts.deadline, PEER_OPEN_MS);
+    if (openMs <= 0) throw lobbyBudgetError();
+    const id = await waitPeerOpen(guest, openMs);
+    assertLobbyJoinFresh(opts.epoch, opts.deadline);
     lobby.peer = guest;
     lobby.selfId = id;
     lobby.isHost = false;
     wireLobbyPeerEvents();
 
-    let lastErr = null;
-    let hubMissing = false;
-    for (let i = 0; i < LOBBY_GUEST_RETRIES; i++) {
-      try {
-        await connectLobbyDataToHost(guest, hostId);
-        return;
-      } catch (err) {
-        lastErr = err;
-        if (isIdUnavailableError(err)) {
-          hubMissing = true;
-          break;
-        }
-        await sleep(400 + i * 250);
-      }
-    }
+    const first = await tryLobbyGuestConnect(guest, hostId, opts);
+    if (first.ok) return;
 
-    // Hub gone / zombie: drop guest and reclaim durable hub id.
+    // Hub gone / zombie / flake: drop guest and reclaim durable hub id.
     destroyPeerQuiet(guest);
     clearLobbyPeerSession();
-    if (hubMissing || lastErr) {
-      if (await claimLobbyHost(hostId, PEER_OPEN_MS)) return;
+    assertLobbyJoinFresh(opts.epoch, opts.deadline);
+    if (await claimLobbyHost(hostId, PEER_OPEN_MS, opts)) return;
+
+    // Second short guest pass only if wall-clock budget remains.
+    assertLobbyJoinFresh(opts.epoch, opts.deadline);
+    if (msUntilDeadline(opts.deadline, PEER_OPEN_MS) < 2500) {
+      throw lobbyJoinError(first.lastErr || lobbyBudgetError());
     }
-    throw lobbyJoinError(lastErr || new Error('Lobby-Host nicht erreichbar.'));
+
+    const guest2 = new Peer(PEER_OPTS);
+    try {
+      const openMs2 = msUntilDeadline(opts.deadline, PEER_OPEN_MS);
+      const id2 = await waitPeerOpen(guest2, openMs2);
+      assertLobbyJoinFresh(opts.epoch, opts.deadline);
+      lobby.peer = guest2;
+      lobby.selfId = id2;
+      lobby.isHost = false;
+      wireLobbyPeerEvents();
+      const second = await tryLobbyGuestConnect(guest2, hostId, opts);
+      if (second.ok) return;
+      destroyPeerQuiet(guest2);
+      clearLobbyPeerSession();
+      if (await claimLobbyHost(hostId, msUntilDeadline(opts.deadline, PEER_OPEN_MS), opts)) {
+        return;
+      }
+      throw lobbyJoinError(second.lastErr || first.lastErr || lobbyBudgetError());
+    } catch (err2) {
+      destroyPeerQuiet(guest2);
+      clearLobbyPeerSession();
+      throw lobbyJoinError(err2);
+    }
   } catch (err) {
     if (lobby.peer === guest) {
       destroyPeerQuiet(guest);
@@ -1504,36 +1622,18 @@ async function createLobbyHostOrGuest() {
     } else {
       destroyPeerQuiet(guest);
     }
-    // Guest peer open failed, or reclaim above threw: one more host claim, then guest again.
-    if (await claimLobbyHost(hostId, PEER_OPEN_MS)) return;
-
-    const guest2 = new Peer(PEER_OPTS);
+    if (err?.type === 'aborted') throw err;
+    // Guest open failed: one reclaim if budget remains.
     try {
-      const id2 = await waitPeerOpen(guest2, PEER_OPEN_MS);
-      lobby.peer = guest2;
-      lobby.selfId = id2;
-      lobby.isHost = false;
-      wireLobbyPeerEvents();
-      let lastErr2 = null;
-      for (let i = 0; i < LOBBY_GUEST_RETRIES; i++) {
-        try {
-          await connectLobbyDataToHost(guest2, hostId);
-          return;
-        } catch (e2) {
-          lastErr2 = e2;
-          if (isIdUnavailableError(e2)) break;
-          await sleep(500 + i * 300);
-        }
+      assertLobbyJoinFresh(opts.epoch, opts.deadline);
+      if (await claimLobbyHost(hostId, msUntilDeadline(opts.deadline, PEER_OPEN_MS), opts)) {
+        return;
       }
-      destroyPeerQuiet(guest2);
-      clearLobbyPeerSession();
-      if (await claimLobbyHost(hostId, PEER_OPEN_MS)) return;
-      throw lobbyJoinError(lastErr2 || err);
-    } catch (err2) {
-      destroyPeerQuiet(guest2);
-      clearLobbyPeerSession();
-      throw lobbyJoinError(err2);
+    } catch (reclaimErr) {
+      if (reclaimErr?.type === 'aborted') throw reclaimErr;
+      throw lobbyJoinError(reclaimErr);
     }
+    throw lobbyJoinError(err);
   }
 }
 
@@ -1661,18 +1761,37 @@ async function enterLobby() {
     return;
   }
 
+  // Re-entry while Verbinde… would stack PeerJS sessions and leave the button stuck.
+  if (lobby.joining) return;
+
   const name = els.nameInput.value.trim() || `Gast-${Math.floor(Math.random() * 90 + 10)}`;
   lobby.displayName = name;
   state.displayName = name;
   saveName(name);
 
+  lobby.joining = true;
+  const epoch = ++lobbyJoinEpoch;
+  const deadline = Date.now() + ENTER_LOBBY_BUDGET_MS;
+
   setEnterLobbyBtn('Verbinde…', true);
   els.lobbyJoinHint.classList.remove('warn');
   els.lobbyJoinHint.textContent = 'Lobby über PeerJS…';
 
+  let budgetTimer = null;
   try {
-    // createLobbyHostOrGuest wires peer events as soon as the Peer opens (multi-guest race).
-    await createLobbyHostOrGuest();
+    // Hard wall-clock race: guest retries + zombie reclaim must not exceed budget.
+    await Promise.race([
+      createLobbyHostOrGuest({ deadline, epoch }),
+      new Promise((_, reject) => {
+        budgetTimer = setTimeout(() => reject(lobbyBudgetError()), ENTER_LOBBY_BUDGET_MS);
+      }),
+    ]);
+
+    if (epoch !== lobbyJoinEpoch) return;
+    if (!lobby.peer || !lobby.selfId) {
+      throw new Error('Lobby verbinden fehlgeschlagen. Bitte erneut tippen.');
+    }
+
     startLobbyHeartbeat();
 
     els.lobbyYouName.textContent = name;
@@ -1687,12 +1806,33 @@ async function enterLobby() {
     els.lobbyJoinHint.classList.remove('warn');
     renderLobbyPeers();
   } catch (err) {
+    if (epoch !== lobbyJoinEpoch) return;
     console.error(err);
+    // Invalidate in-flight PeerJS work from this attempt, then drop peers.
+    lobbyJoinEpoch += 1;
     cleanupLobby();
     setEnterLobbyBtn('Erneut versuchen', false);
     const friendly = lobbyJoinError(err);
     els.lobbyJoinHint.textContent = friendly.message || String(friendly);
     els.lobbyJoinHint.classList.add('warn');
+  } finally {
+    if (budgetTimer != null) clearTimeout(budgetTimer);
+    lobby.joining = false;
+    // Safety net: never leave the primary CTA disabled on „Verbinde…“.
+    const label = els.enterLobbyBtn.textContent || '';
+    if (els.enterLobbyBtn.disabled || /verbinde/i.test(label)) {
+      const connected = !!(lobby.peer && lobby.selfId);
+      if (!connected) {
+        setEnterLobbyBtn('Erneut versuchen', false);
+        if (!els.lobbyJoinHint.classList.contains('warn')) {
+          els.lobbyJoinHint.textContent =
+            'Lobby verbinden fehlgeschlagen. Bitte erneut tippen.';
+          els.lobbyJoinHint.classList.add('warn');
+        }
+      } else if (/verbinde/i.test(label)) {
+        setEnterLobbyBtn('Lobby betreten', false);
+      }
+    }
   }
 }
 
@@ -1824,6 +1964,7 @@ function cleanupSession() {
 
 function cleanupLobby() {
   lobby.destroyed = true;
+  lobby.joining = false;
   stopLobbyHeartbeat();
   for (const [, conn] of lobby.dataCons) {
     try {
@@ -2023,7 +2164,16 @@ function boot() {
     getSelf: () => (lobby.selfId ? lobbySelfMeta() : null),
     getSpaceId: () => lobby.spaceId || null,
     getLobbyId: () => SHARED_LOBBY_ID,
-    isConnected: () => !!(lobby.peer && lobby.selfId),
+    /**
+     * True only when lobby join finished: host claimed, or guest DataConnection to hub is open.
+     * Peer open alone is not enough (avoids „Online“ / tests while still on Verbinde…).
+     */
+    isConnected: () => {
+      if (lobby.joining || !lobby.peer || !lobby.selfId) return false;
+      if (lobby.isHost) return true;
+      const hub = lobby.dataCons.get(lobby.hostId);
+      return !!(hub && hub.open);
+    },
     connectPeer: connectLobbyPeer,
     lobbyPeerId,
     sharedLobbyId: SHARED_LOBBY_ID,
@@ -2042,7 +2192,13 @@ function boot() {
       peerCount: state.peers.size,
       peers: [...state.peers.values()].map((p) => ({ id: p.id, name: p.name })),
       connected: !!(state.peer && state.selfId),
-      lobbyConnected: !!(lobby.peer && lobby.selfId),
+      lobbyConnected: (() => {
+        if (lobby.joining || !lobby.peer || !lobby.selfId) return false;
+        if (lobby.isHost) return true;
+        const hub = lobby.dataCons.get(lobby.hostId);
+        return !!(hub && hub.open);
+      })(),
+      lobbyJoining: !!lobby.joining,
       spaceId: lobby.spaceId || null,
       lobbyId: SHARED_LOBBY_ID,
       lobbyPeers: lobbyApi.getPeers(),
@@ -2066,6 +2222,8 @@ function boot() {
     generateRoomCode,
     peerConfig: () => ({ ...peerResolved.config, source: PEER_SOURCE, storageKey: PEER_STORAGE_KEY }),
     lobby: lobbyApi,
+    /** Wall-clock enterLobby cap (ms) — tests assert Verbinde never exceeds this. */
+    enterLobbyBudgetMs: ENTER_LOBBY_BUDGET_MS,
   };
   window.__speek = testApi;
   window.__speedchat = testApi; // legacy alias
