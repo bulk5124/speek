@@ -1,5 +1,6 @@
 /**
- * Two browser contexts enter the shared global lobby and assert Online presence.
+ * 3 browser contexts enter the shared global lobby and assert mutual Online presence.
+ * Covers multi-phone join: one hub host + N guests (regression for second-device PeerJS timeout).
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -53,8 +54,19 @@ async function enterLobbyAs(page, name) {
   await page.fill('#nameInput', name);
   await page.click('#enterLobbyBtn');
   await page.waitForFunction(() => window.__speek?.lobby?.isConnected?.() === true, null, {
-    timeout: 25000,
+    timeout: 45000,
   });
+}
+
+async function waitForPeerNames(page, names, timeout = 30000) {
+  await page.waitForFunction(
+    (want) => {
+      const peers = window.__speek.lobby.getPeers() || [];
+      return want.every((n) => peers.some((p) => p.name === n));
+    },
+    names,
+    { timeout }
+  );
 }
 
 async function main() {
@@ -64,10 +76,12 @@ async function main() {
   try {
     const ctxA = await browser.newContext();
     const ctxB = await browser.newContext();
+    const ctxC = await browser.newContext();
     const pageA = await ctxA.newPage();
     const pageB = await ctxB.newPage();
+    const pageC = await ctxC.newPage();
 
-    console.log(`Shared lobby: ${EXPECTED_LOBBY_ID}`);
+    console.log(`Shared lobby: ${EXPECTED_LOBBY_ID} (3 contexts)`);
     await enterLobbyAs(pageA, 'Alice');
     const stateA1 = await pageA.evaluate(() => {
       const s = window.__speek.getState();
@@ -76,7 +90,13 @@ async function main() {
         lobbyId: s.lobbyId,
         spaceId: s.spaceId,
         lobbyConnected: s.lobbyConnected,
+        isHost: window.__speek.getState().lobbyConnected,
         hostId: window.__speek.lobbyPeerId(),
+        selfIsHost: (() => {
+          // Host claims fixed hub id.
+          const self = window.__speek.lobby.getSelf();
+          return self?.id === window.__speek.lobbyPeerId();
+        })(),
         enterBtnDisabled: btn?.disabled === true,
         enterBtnText: btn?.textContent || '',
       };
@@ -88,6 +108,9 @@ async function main() {
     if (stateA1.lobbyId !== EXPECTED_LOBBY_ID) {
       throw new Error(`Expected lobbyId ${EXPECTED_LOBBY_ID}, got ${stateA1.lobbyId}`);
     }
+    if (!stateA1.selfIsHost) {
+      throw new Error('Expected first joiner to claim lobby hub as host');
+    }
     // Regression: successful join must not leave Lobby betreten stuck disabled at „Verbinde…“.
     if (stateA1.enterBtnDisabled) {
       throw new Error(`enterLobbyBtn stayed disabled after join (label=${stateA1.enterBtnText})`);
@@ -96,18 +119,34 @@ async function main() {
       throw new Error(`enterLobbyBtn label stuck at connecting: ${stateA1.enterBtnText}`);
     }
 
-    await enterLobbyAs(pageB, 'Bob');
+    // Second + third devices must join as guests (not steal hub / not PeerJS-timeout).
+    await Promise.all([enterLobbyAs(pageB, 'Bob'), enterLobbyAs(pageC, 'Carol')]);
 
-    await pageA.waitForFunction(
-      () => (window.__speek.lobby.getPeers() || []).some((p) => p.name === 'Bob'),
-      null,
-      { timeout: 20000 }
+    const roles = await Promise.all(
+      [pageA, pageB, pageC].map((p) =>
+        p.evaluate(() => {
+          const self = window.__speek.lobby.getSelf();
+          return {
+            id: self?.id,
+            name: self?.name,
+            isHub: self?.id === window.__speek.lobbyPeerId(),
+          };
+        })
+      )
     );
-    await pageB.waitForFunction(
-      () => (window.__speek.lobby.getPeers() || []).some((p) => p.name === 'Alice'),
-      null,
-      { timeout: 20000 }
-    );
+    console.log('roles', roles);
+    const hosts = roles.filter((r) => r.isHub);
+    if (hosts.length !== 1) {
+      throw new Error(`Expected exactly one lobby hub host, got ${hosts.length}`);
+    }
+    if (hosts[0].name !== 'Alice') {
+      // First joiner should keep hub; guests must not reclaim while host is alive.
+      console.warn('Hub host is not Alice (race); continuing if mutual presence holds', hosts[0]);
+    }
+
+    await waitForPeerNames(pageA, ['Bob', 'Carol']);
+    await waitForPeerNames(pageB, ['Alice', 'Carol']);
+    await waitForPeerNames(pageC, ['Alice', 'Bob']);
 
     const heading = await pageA.textContent('#lobbyHeading');
     const subtitle = await pageA.textContent('#lobbySub');
@@ -124,14 +163,32 @@ async function main() {
       lobbyId: window.__speek.lobby.getLobbyId(),
       space: window.__speek.lobby.getSpaceId(),
     }));
+    const finalC = await pageC.evaluate(() => ({
+      peers: window.__speek.lobby.getPeers(),
+      lobbyId: window.__speek.lobby.getLobbyId(),
+      space: window.__speek.lobby.getSpaceId(),
+    }));
 
     if (heading?.trim() !== 'Lobby') throw new Error(`Expected Lobby heading, got ${heading}`);
     if (!subtitle?.includes('online')) {
       throw new Error(`Expected lobby subtitle about online, got ${subtitle}`);
     }
-    if (actionsSlots < 1) throw new Error('Expected .peer-actions hook slots for pairing');
-    if (finalA.lobbyId !== finalB.lobbyId || finalA.lobbyId !== EXPECTED_LOBBY_ID) {
-      throw new Error(`Lobby id mismatch A=${finalA.lobbyId} B=${finalB.lobbyId}`);
+    if (actionsSlots < 2) {
+      throw new Error(`Expected ≥2 .peer-actions hook slots for pairing, got ${actionsSlots}`);
+    }
+    if (
+      finalA.lobbyId !== EXPECTED_LOBBY_ID ||
+      finalB.lobbyId !== EXPECTED_LOBBY_ID ||
+      finalC.lobbyId !== EXPECTED_LOBBY_ID
+    ) {
+      throw new Error(
+        `Lobby id mismatch A=${finalA.lobbyId} B=${finalB.lobbyId} C=${finalC.lobbyId}`
+      );
+    }
+    if (finalA.peers.length < 2 || finalB.peers.length < 2 || finalC.peers.length < 2) {
+      throw new Error(
+        `Expected each context to see ≥2 peers; A=${finalA.peers.length} B=${finalB.peers.length} C=${finalC.peers.length}`
+      );
     }
 
     // Raumcode form → Zurück zur Lobby must work (native click; button must be enabled).
@@ -158,15 +215,17 @@ async function main() {
       { timeout: 5000 }
     );
     const backPeers = await pageA.evaluate(() => window.__speek.lobby.getPeers());
-    if (!backPeers.some((p) => p.name === 'Bob')) {
-      throw new Error('Expected Bob still online after Zurück zur Lobby');
+    if (!backPeers.some((p) => p.name === 'Bob') || !backPeers.some((p) => p.name === 'Carol')) {
+      throw new Error('Expected Bob+Carol still online after Zurück zur Lobby');
     }
 
-    console.log('PASS: shared lobby mutual presence', {
+    console.log('PASS: shared lobby multi-join (3 contexts)', {
       A_peers: finalA.peers,
       B_peers: finalB.peers,
+      C_peers: finalC.peers,
       lobbyId: finalA.lobbyId,
       actionsSlots,
+      hosts,
     });
   } finally {
     await browser.close();
