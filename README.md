@@ -35,7 +35,7 @@ Ausführlich: [`START.md`](./START.md)
 ## Technik
 
 - **Frontend:** statisches HTML/CSS/JS
-- **Shared Lobby:** PeerJS-Hub-ID `speeklobbydefault` — eine Online-Liste für alle
+- **Shared Lobby:** PeerJS-Mesh-Slots `speeklb0`…`speeklb7` (kein exklusiver Hub) — eine Online-Liste für alle
 - **Signaling / Room presence:** PeerJS — Default **Cloud** (`0.peerjs.com`); Firmenpfad: **LAN PeerServer** ([`peerserver/`](./peerserver/), Raum-Host-Peer-ID `scv1{code}`)
 - **Peer-Host konfigurierbar:** Query / `localStorage` / `window.SPEEK_PEER_CONFIG` — siehe [`peer-config.js`](./peer-config.js)
 - **Medien:** WebRTC `MediaConnection` (Audio-Tracks), PTT via `MediaStreamTrack.enabled` (unverändert)
