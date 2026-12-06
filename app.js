@@ -1,6 +1,8 @@
 /**
  * Speek hosted — shared global lobby + room-code PTT over PeerJS + WebRTC media (DTLS-SRTP).
- * Lobby: single well-known PeerJS id `speeklobbydefault` (everyone in one Online list).
+ * Lobby: multi-slot PeerJS mesh (`speeklb0`…`speeklbN`) — no exclusive hub id.
+ *   Each phone claims a free slot (own PeerJS id), then DataConnects to other slots.
+ *   Logical lobby id `speeklobbydefault` is API/UI only (not a claimed PeerJS id).
  * Voice: PeerJS DataConnections for presence; MediaConnections for P2P audio.
  * PeerJS room host-ID prefix `scv1` is protocol-stable — keep for room compatibility.
  * Signaling host: public PeerJS cloud by default; LAN PeerServer via query/localStorage (peer-config.js).
@@ -92,8 +94,15 @@ const PEER_OPTS = toPeerJsOptions(peerResolved.config);
 const PEER_SOURCE = peerResolved.source;
 
 const AVATAR_COLORS = ['#0b6e6e', '#2a5f8f', '#8a4b2a', '#5a4a8f', '#2f6b6b', '#6b3a4a'];
-/** Single shared lobby for everyone (PeerJS hub id). */
+/**
+ * Logical shared lobby id (API / UI). Not used as an exclusive PeerJS peer id —
+ * phones claim mesh slots instead (avoids zombie-hub lockout on mobile).
+ */
 const SHARED_LOBBY_ID = 'speeklobbydefault';
+/** Legacy exclusive hub — still probed for discovery so older tabs remain visible. */
+const LEGACY_LOBBY_HUB_ID = 'speeklobbydefault';
+const LOBBY_SLOT_PREFIX = 'speeklb';
+const LOBBY_SLOT_COUNT = 8;
 const LOBBY_HEARTBEAT_MS = 12000;
 
 const state = {
@@ -167,9 +176,37 @@ function hostPeerId(roomCode) {
   return `scv1${roomCode.toLowerCase()}`;
 }
 
-/** Well-known shared lobby hub id (PeerJS alphanumeric-safe). */
+/** Logical lobby id (not an exclusive PeerJS hub). */
 function lobbyPeerId() {
   return SHARED_LOBBY_ID;
+}
+
+/** Well-known PeerJS slot ids for mesh discovery (alphanumeric-safe). */
+function lobbySlotIds() {
+  return Array.from({ length: LOBBY_SLOT_COUNT }, (_, i) => `${LOBBY_SLOT_PREFIX}${i}`);
+}
+
+function isLobbySlotId(id) {
+  if (typeof id !== 'string' || !id) return false;
+  if (id === LEGACY_LOBBY_HUB_ID) return true;
+  return new RegExp(`^${LOBBY_SLOT_PREFIX}\\d+$`).test(id);
+}
+
+/** Slot ids + legacy hub — everyone dials these to find the mesh. */
+function lobbyDiscoveryTargets(exceptId = null) {
+  const ids = [...lobbySlotIds()];
+  if (!ids.includes(LEGACY_LOBBY_HUB_ID)) ids.push(LEGACY_LOBBY_HUB_ID);
+  return exceptId ? ids.filter((id) => id !== exceptId) : ids;
+}
+
+function shuffleInPlace(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
 }
 
 function deviceLabel() {
@@ -544,7 +581,8 @@ function attachLobbyDataConn(conn, remoteHintId) {
 
   conn.on('open', () => {
     conn.send(JSON.stringify({ type: 'lobby-hello', peer: lobbySelfMeta() }));
-    if (lobby.isHost) pushLobbyPeerList();
+    // Mesh: every member publishes the Online list (no exclusive hub).
+    pushLobbyPeerList();
     // Pairing listens on the same DataConnection for pair-* messages.
     pairing?.wireConn(conn);
   });
@@ -714,17 +752,18 @@ function onLobbyPresence(msg, fromId) {
           status: msg.peer.status === 'busy' ? 'busy' : 'online',
           updatedAt: Date.now(),
         });
+        ensureLobbyDataTo(msg.peer.id);
         renderLobbyPeers();
-        if (lobby.isHost) pushLobbyPeerList();
+        pushLobbyPeerList();
       }
       break;
     }
     case 'lobby-peers': {
       if (!Array.isArray(msg.peers)) break;
-      const next = new Map();
+      // Merge (do not replace) so partial lists from other mesh members do not wipe peers.
       for (const p of msg.peers) {
         if (!p || !p.id || p.id === lobby.selfId) continue;
-        next.set(p.id, {
+        lobby.peers.set(p.id, {
           id: p.id,
           name: p.name || 'Gast',
           device: p.device || 'Browser',
@@ -733,7 +772,6 @@ function onLobbyPresence(msg, fromId) {
         });
         ensureLobbyDataTo(p.id);
       }
-      lobby.peers = next;
       renderLobbyPeers();
       break;
     }
@@ -742,8 +780,9 @@ function onLobbyPresence(msg, fromId) {
       break;
     }
     case 'lobby-relay': {
-      if (lobby.isHost && msg.payload) {
-        lobbyBroadcast({ ...msg.payload, _via: fromId }, fromId);
+      // Mesh flood with single hop (_fwd) — keeps older clients working without a hub.
+      if (msg.payload && !msg._fwd) {
+        lobbyBroadcast({ ...msg.payload, _via: fromId, _fwd: true }, fromId);
         if (msg.payload.type === 'lobby-hello' || msg.payload.type === 'lobby-ping') {
           onLobbyPresence(msg.payload, fromId);
         }
@@ -766,7 +805,7 @@ function pushPeerList() {
 }
 
 function pushLobbyPeerList() {
-  if (!lobby.isHost) return;
+  if (!lobby.peer || !lobby.selfId) return;
   const peers = [lobbySelfMeta(), ...lobby.peers.values()].map(({ id, name, device, status }) => ({
     id,
     name,
@@ -797,12 +836,10 @@ function ensureDataTo(peerId) {
 function ensureLobbyDataTo(peerId) {
   if (!lobby.peer || peerId === lobby.selfId) return;
   if (lobby.dataCons.has(peerId)) return;
-  if (!lobby.isHost && peerId !== lobby.hostId) {
-    if (lobby.selfId < peerId) {
-      const conn = lobby.peer.connect(peerId, { reliable: true });
-      attachLobbyDataConn(conn, peerId);
-    }
-    return;
+  // Mesh: lex-lower dials first to cut glare; either side may already be connected via slot dial.
+  if (lobby.selfId < peerId) {
+    const conn = lobby.peer.connect(peerId, { reliable: true });
+    attachLobbyDataConn(conn, peerId);
   }
 }
 
@@ -840,10 +877,8 @@ function onLobbyPeerGone(peerId) {
     lobby.dataCons.delete(peerId);
   }
   renderLobbyPeers();
-  if (lobby.isHost) {
-    lobbyBroadcast({ type: 'lobby-peer-left', id: peerId });
-    pushLobbyPeerList();
-  }
+  lobbyBroadcast({ type: 'lobby-peer-left', id: peerId });
+  pushLobbyPeerList();
 }
 
 function teardownMedia(peerId) {
@@ -1224,12 +1259,11 @@ function destroyPeerQuiet(peer) {
 /**
  * Peer open / connect budgets.
  * Hard ENTER_LOBBY_BUDGET_MS caps the whole join so mobile never sits forever on „Verbinde…“.
- * Per-step budgets stay short; users retry via „Erneut versuchen“ on PeerJS cloud flake.
+ * Slot claim is short (unavailable-id is fast); mesh dials run in parallel across slots.
  */
 const PEER_OPEN_MS = 10000;
-const LOBBY_HOST_CLAIM_MS = 4500;
-const LOBBY_GUEST_CONNECT_MS = 7000;
-const LOBBY_GUEST_RETRIES = 3;
+const LOBBY_SLOT_CLAIM_MS = 2200;
+const LOBBY_SLOT_CONNECT_MS = 4500;
 /** Wall-clock cap for enterLobby — always Online or fail with retry (never infinite Verbinde). */
 const ENTER_LOBBY_BUDGET_MS = 28000;
 
@@ -1249,9 +1283,9 @@ function lobbyJoinError(err) {
       'Lobby verbinden fehlgeschlagen (PeerJS Timeout). Bitte erneut tippen — auf dem Handy oft beim 2. Versuch.'
     );
   }
-  if (isIdUnavailableError(err) || /nicht erreichbar/i.test(msg)) {
+  if (isIdUnavailableError(err) || /nicht erreichbar/i.test(msg) || /mesh/i.test(msg)) {
     return new Error(
-      'Lobby verbinden fehlgeschlagen — Host antwortet nicht. Bitte erneut tippen.'
+      'Lobby verbinden fehlgeschlagen — andere Geräte nicht erreichbar. Bitte erneut tippen.'
     );
   }
   if (msg && !/^Lobby verbinden fehlgeschlagen/i.test(msg)) {
@@ -1434,35 +1468,36 @@ async function createAsHostOrGuest(roomCode, opts = {}) {
 }
 
 /**
- * @param {string} hostId
+ * Claim one mesh slot PeerJS id. Returns true on open; false if taken / timed out.
+ * @param {string} slotId
  * @param {number} [timeoutMs]
  * @param {{ deadline?: number, epoch?: number }} [opts]
  */
-async function claimLobbyHost(hostId, timeoutMs = LOBBY_HOST_CLAIM_MS, opts = {}) {
+async function claimLobbySlot(slotId, timeoutMs = LOBBY_SLOT_CLAIM_MS, opts = {}) {
   assertLobbyJoinFresh(opts.epoch, opts.deadline);
   const openMs = msUntilDeadline(opts.deadline, timeoutMs);
   if (openMs <= 0) throw lobbyBudgetError();
 
-  const hostTry = new Peer(hostId, PEER_OPTS);
+  const hostTry = new Peer(slotId, PEER_OPTS);
   try {
     const id = await waitPeerOpen(hostTry, openMs);
     assertLobbyJoinFresh(opts.epoch, opts.deadline);
     lobby.peer = hostTry;
     lobby.selfId = id;
-    lobby.isHost = true;
-    // Accept guests immediately — do not wait for enterLobby UI setup.
+    lobby.isHost = true; // slot holder publishes presence (mesh — not exclusive hub)
+    lobby.hostId = id;
+    // Accept mesh peers immediately — do not wait for enterLobby UI setup.
     wireLobbyPeerEvents();
     return true;
   } catch (err) {
     destroyPeerQuiet(hostTry);
     if (err?.type === 'aborted') throw err;
-    // Step timeout: fall through to guest/reclaim unless the wall-clock budget is spent.
     if (err?.type === 'timeout') {
       if (opts.deadline != null && Date.now() >= opts.deadline) throw err;
       return false;
     }
     if (err && !isIdUnavailableError(err)) {
-      console.warn('Lobby host claim failed, joining as guest', err.type || err);
+      console.warn('Lobby slot claim failed', slotId, err.type || err);
     }
     return false;
   }
@@ -1473,6 +1508,7 @@ function clearLobbyPeerSession() {
   lobbyEventsPeer = null;
   lobby.selfId = null;
   lobby.isHost = false;
+  lobby.hostId = '';
   for (const [, conn] of lobby.dataCons) {
     try {
       conn.close();
@@ -1483,34 +1519,34 @@ function clearLobbyPeerSession() {
   lobby.dataCons.clear();
 }
 
-/** Guest → hub DataConnection with timeout (mirrors room connectDataToHost). */
-function connectLobbyDataToHost(guest, hostId, timeoutMs = LOBBY_GUEST_CONNECT_MS) {
-  const stale = lobby.dataCons.get(hostId);
+/** Dial one discovery target with timeout (slot or legacy hub). */
+function connectLobbyDataToPeer(peer, peerId, timeoutMs = LOBBY_SLOT_CONNECT_MS) {
+  const stale = lobby.dataCons.get(peerId);
   if (stale) {
     try {
       stale.close();
     } catch {
       /* ignore */
     }
-    lobby.dataCons.delete(hostId);
+    lobby.dataCons.delete(peerId);
   }
 
-  const conn = guest.connect(hostId, { reliable: true });
-  attachLobbyDataConn(conn, hostId);
+  const conn = peer.connect(peerId, { reliable: true });
+  attachLobbyDataConn(conn, peerId);
   return new Promise((resolve, reject) => {
     if (conn.open) {
       resolve(conn);
       return;
     }
     const t = setTimeout(() => {
-      const err = new Error('Lobby-Host nicht erreichbar.');
+      const err = new Error('Lobby-Peer nicht erreichbar.');
       err.type = 'timeout';
       try {
         conn.close();
       } catch {
         /* ignore */
       }
-      lobby.dataCons.delete(hostId);
+      if (lobby.dataCons.get(peerId) === conn) lobby.dataCons.delete(peerId);
       reject(err);
     }, Math.max(1, timeoutMs | 0));
     conn.on('open', () => {
@@ -1519,53 +1555,103 @@ function connectLobbyDataToHost(guest, hostId, timeoutMs = LOBBY_GUEST_CONNECT_M
     });
     conn.on('error', (e) => {
       clearTimeout(t);
-      lobby.dataCons.delete(hostId);
+      if (lobby.dataCons.get(peerId) === conn) lobby.dataCons.delete(peerId);
       reject(e);
     });
   });
 }
 
 /**
- * Try guest DataConnection to hub with short retries; respects enterLobby deadline.
- * @returns {Promise<'ok'|'hub-missing'|'fail'>}
+ * Parallel dial of every mesh slot (+ legacy hub). Returns count of open DataConnections.
+ * @param {{ deadline?: number, epoch?: number }} [opts]
  */
-async function tryLobbyGuestConnect(guest, hostId, opts = {}) {
-  let lastErr = null;
-  for (let i = 0; i < LOBBY_GUEST_RETRIES; i++) {
-    assertLobbyJoinFresh(opts.epoch, opts.deadline);
-    const stepMs = msUntilDeadline(opts.deadline, LOBBY_GUEST_CONNECT_MS);
-    if (stepMs < 800) break;
-    try {
-      await connectLobbyDataToHost(guest, hostId, stepMs);
-      return { ok: true, lastErr: null };
-    } catch (err) {
-      lastErr = err;
-      if (isIdUnavailableError(err)) {
-        return { ok: false, hubMissing: true, lastErr };
+async function meshDiscoverLobbyPeers(opts = {}) {
+  if (!lobby.peer || !lobby.selfId) return 0;
+  const targets = lobbyDiscoveryTargets(lobby.selfId);
+  const stepCap = Math.min(
+    LOBBY_SLOT_CONNECT_MS,
+    Math.max(0, msUntilDeadline(opts.deadline, LOBBY_SLOT_CONNECT_MS))
+  );
+  if (stepCap < 600) return countOpenLobbyCons();
+
+  await Promise.all(
+    targets.map(async (targetId) => {
+      try {
+        assertLobbyJoinFresh(opts.epoch, opts.deadline);
+        if (lobby.dataCons.get(targetId)?.open) return;
+        await connectLobbyDataToPeer(lobby.peer, targetId, stepCap);
+      } catch {
+        /* empty or zombie slot — ignore */
       }
-      await sleep(Math.min(350 + i * 200, msUntilDeadline(opts.deadline, 900)));
-    }
+    })
+  );
+
+  for (const peerId of lobby.peers.keys()) {
+    ensureLobbyDataTo(peerId);
   }
-  return { ok: false, hubMissing: false, lastErr };
+  return countOpenLobbyCons();
+}
+
+function countOpenLobbyCons() {
+  let n = 0;
+  for (const conn of lobby.dataCons.values()) {
+    if (conn.open) n += 1;
+  }
+  return n;
 }
 
 /**
- * Shared lobby: first device claims hub id `speeklobbydefault`; others join as guests.
- * Always finishes within ENTER_LOBBY_BUDGET_MS (caller) — short guest retries, then reclaim,
- * optional one short second guest pass if budget remains. Never hangs on Verbinde.
+ * Background heal: dial slots we are not yet linked to (late joiners / zombie recovery).
+ * Non-blocking; used from heartbeat.
+ */
+function softRescanLobbySlots() {
+  if (!lobby.peer || lobby.destroyed || lobby.joining || !lobby.selfId) return;
+  for (const id of lobbyDiscoveryTargets(lobby.selfId)) {
+    if (lobby.dataCons.get(id)?.open) continue;
+    if (lobby.dataCons.has(id)) continue;
+    try {
+      const conn = lobby.peer.connect(id, { reliable: true });
+      attachLobbyDataConn(conn, id);
+      setTimeout(() => {
+        if (conn.open) return;
+        try {
+          conn.close();
+        } catch {
+          /* ignore */
+        }
+        if (lobby.dataCons.get(id) === conn) lobby.dataCons.delete(id);
+      }, 4000);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Shared lobby mesh: each device claims a free PeerJS slot (`speeklbN`); no exclusive hub.
+ * Then dials other slots in parallel for Online presence. Finishes within ENTER_LOBBY_BUDGET_MS.
  *
  * @param {{ deadline?: number, epoch?: number }} [opts]
  */
 async function createLobbyHostOrGuest(opts = {}) {
-  const hostId = lobbyPeerId();
-  lobby.hostId = hostId;
   lobby.spaceId = SHARED_LOBBY_ID;
-
+  lobby.hostId = '';
   assertLobbyJoinFresh(opts.epoch, opts.deadline);
 
-  // Fast host claim (unavailable-id usually arrives quickly when hub is taken).
-  if (await claimLobbyHost(hostId, LOBBY_HOST_CLAIM_MS, opts)) return;
+  const slots = shuffleInPlace(lobbySlotIds());
 
+  // 1) Claim any free slot — each phone gets its own PeerJS id (fixes 2nd-phone hub lockout).
+  for (const slotId of slots) {
+    assertLobbyJoinFresh(opts.epoch, opts.deadline);
+    const left = msUntilDeadline(opts.deadline, LOBBY_SLOT_CLAIM_MS);
+    if (left < 1100) break;
+    if (await claimLobbySlot(slotId, Math.min(LOBBY_SLOT_CLAIM_MS, left), opts)) {
+      await meshDiscoverLobbyPeers(opts);
+      return;
+    }
+  }
+
+  // 2) All slots busy — join as random guest into the mesh (still no exclusive hub).
   assertLobbyJoinFresh(opts.epoch, opts.deadline);
   const guest = new Peer(PEER_OPTS);
   try {
@@ -1576,45 +1662,27 @@ async function createLobbyHostOrGuest(opts = {}) {
     lobby.peer = guest;
     lobby.selfId = id;
     lobby.isHost = false;
+    lobby.hostId = '';
     wireLobbyPeerEvents();
 
-    const first = await tryLobbyGuestConnect(guest, hostId, opts);
-    if (first.ok) return;
+    const linked = await meshDiscoverLobbyPeers(opts);
+    if (linked > 0) return;
 
-    // Hub gone / zombie / flake: drop guest and reclaim durable hub id.
+    // 3) Mesh unreachable (zombies): drop guest, reclaim any freed slot.
     destroyPeerQuiet(guest);
     clearLobbyPeerSession();
     assertLobbyJoinFresh(opts.epoch, opts.deadline);
-    if (await claimLobbyHost(hostId, PEER_OPEN_MS, opts)) return;
-
-    // Second short guest pass only if wall-clock budget remains.
-    assertLobbyJoinFresh(opts.epoch, opts.deadline);
-    if (msUntilDeadline(opts.deadline, PEER_OPEN_MS) < 2500) {
-      throw lobbyJoinError(first.lastErr || lobbyBudgetError());
-    }
-
-    const guest2 = new Peer(PEER_OPTS);
-    try {
-      const openMs2 = msUntilDeadline(opts.deadline, PEER_OPEN_MS);
-      const id2 = await waitPeerOpen(guest2, openMs2);
+    for (const slotId of shuffleInPlace(lobbySlotIds())) {
       assertLobbyJoinFresh(opts.epoch, opts.deadline);
-      lobby.peer = guest2;
-      lobby.selfId = id2;
-      lobby.isHost = false;
-      wireLobbyPeerEvents();
-      const second = await tryLobbyGuestConnect(guest2, hostId, opts);
-      if (second.ok) return;
-      destroyPeerQuiet(guest2);
-      clearLobbyPeerSession();
-      if (await claimLobbyHost(hostId, msUntilDeadline(opts.deadline, PEER_OPEN_MS), opts)) {
+      if (msUntilDeadline(opts.deadline, 1) < 1200) break;
+      if (
+        await claimLobbySlot(slotId, msUntilDeadline(opts.deadline, LOBBY_SLOT_CLAIM_MS), opts)
+      ) {
+        await meshDiscoverLobbyPeers(opts);
         return;
       }
-      throw lobbyJoinError(second.lastErr || first.lastErr || lobbyBudgetError());
-    } catch (err2) {
-      destroyPeerQuiet(guest2);
-      clearLobbyPeerSession();
-      throw lobbyJoinError(err2);
     }
+    throw lobbyJoinError(new Error('Lobby-Mesh nicht erreichbar.'));
   } catch (err) {
     if (lobby.peer === guest) {
       destroyPeerQuiet(guest);
@@ -1623,16 +1691,6 @@ async function createLobbyHostOrGuest(opts = {}) {
       destroyPeerQuiet(guest);
     }
     if (err?.type === 'aborted') throw err;
-    // Guest open failed: one reclaim if budget remains.
-    try {
-      assertLobbyJoinFresh(opts.epoch, opts.deadline);
-      if (await claimLobbyHost(hostId, msUntilDeadline(opts.deadline, PEER_OPEN_MS), opts)) {
-        return;
-      }
-    } catch (reclaimErr) {
-      if (reclaimErr?.type === 'aborted') throw reclaimErr;
-      throw lobbyJoinError(reclaimErr);
-    }
     throw lobbyJoinError(err);
   }
 }
@@ -1723,13 +1781,9 @@ function startLobbyHeartbeat() {
   lobby.heartbeatTimer = setInterval(() => {
     if (!lobby.peer || lobby.destroyed) return;
     const payload = { type: 'lobby-ping', peer: lobbySelfMeta() };
-    if (lobby.isHost) {
-      lobbyBroadcast(payload);
-      pushLobbyPeerList();
-    } else {
-      lobbySendTo(lobby.hostId, { type: 'lobby-relay', payload });
-      lobbyBroadcast(payload);
-    }
+    lobbyBroadcast(payload);
+    pushLobbyPeerList();
+    softRescanLobbySlots();
   }, LOBBY_HEARTBEAT_MS);
 }
 
@@ -1744,13 +1798,8 @@ function setLobbyBusy(busy) {
   lobby.status = busy ? 'busy' : 'online';
   if (!lobby.peer || !lobby.selfId) return;
   const payload = { type: 'lobby-ping', peer: lobbySelfMeta() };
-  if (lobby.isHost) {
-    lobbyBroadcast(payload);
-    pushLobbyPeerList();
-  } else {
-    lobbySendTo(lobby.hostId, { type: 'lobby-relay', payload });
-    lobbyBroadcast(payload);
-  }
+  lobbyBroadcast(payload);
+  pushLobbyPeerList();
 }
 
 async function enterLobby() {
@@ -1795,7 +1844,7 @@ async function enterLobby() {
     startLobbyHeartbeat();
 
     els.lobbyYouName.textContent = name;
-    setLobbyStatus(lobby.isHost ? 'Online · Lobby-Host' : 'Online');
+    setLobbyStatus('Online');
 
     els.lobbyJoinPanel.classList.add('hidden');
     els.lobbyPanel.classList.remove('hidden');
@@ -2006,7 +2055,7 @@ function leaveRoom() {
   if (lobby.selfId && lobby.peer) {
     els.lobbyPanel.classList.remove('hidden');
     setEnterLobbyBtn('Lobby betreten', false);
-    setLobbyStatus(lobby.isHost ? 'Online · Lobby-Host' : 'Online');
+    setLobbyStatus('Online');
   } else {
     els.lobbyJoinPanel.classList.remove('hidden');
     setEnterLobbyBtn('Lobby betreten', false);
@@ -2085,7 +2134,7 @@ function returnToLobbyUi() {
   els.lobbyJoinPanel.classList.add('hidden');
   els.lobbyPanel.classList.remove('hidden');
   setEnterLobbyBtn('Lobby betreten', false);
-  setLobbyStatus(lobby.isHost ? 'Online · Lobby-Host' : 'Online');
+  setLobbyStatus('Online');
   renderLobbyPeers();
 }
 
@@ -2165,17 +2214,18 @@ function boot() {
     getSpaceId: () => lobby.spaceId || null,
     getLobbyId: () => SHARED_LOBBY_ID,
     /**
-     * True only when lobby join finished: host claimed, or guest DataConnection to hub is open.
+     * True when lobby join finished: mesh slot claimed, or guest with ≥1 open DataConnection.
      * Peer open alone is not enough (avoids „Online“ / tests while still on Verbinde…).
      */
     isConnected: () => {
       if (lobby.joining || !lobby.peer || !lobby.selfId) return false;
-      if (lobby.isHost) return true;
-      const hub = lobby.dataCons.get(lobby.hostId);
-      return !!(hub && hub.open);
+      if (isLobbySlotId(lobby.selfId)) return true;
+      return countOpenLobbyCons() > 0;
     },
     connectPeer: connectLobbyPeer,
     lobbyPeerId,
+    lobbySlotIds,
+    isLobbySlotId,
     sharedLobbyId: SHARED_LOBBY_ID,
     on: onLobbyEvent,
     off: (eventName, handler) => lobbyListeners.get(eventName)?.delete(handler),
@@ -2194,13 +2244,13 @@ function boot() {
       connected: !!(state.peer && state.selfId),
       lobbyConnected: (() => {
         if (lobby.joining || !lobby.peer || !lobby.selfId) return false;
-        if (lobby.isHost) return true;
-        const hub = lobby.dataCons.get(lobby.hostId);
-        return !!(hub && hub.open);
+        if (isLobbySlotId(lobby.selfId)) return true;
+        return countOpenLobbyCons() > 0;
       })(),
       lobbyJoining: !!lobby.joining,
       spaceId: lobby.spaceId || null,
       lobbyId: SHARED_LOBBY_ID,
+      lobbySlotId: isLobbySlotId(lobby.selfId) ? lobby.selfId : null,
       lobbyPeers: lobbyApi.getPeers(),
       micPending: !!state.micPending,
       hasLocalStream: !!state.localStream,
@@ -2215,6 +2265,8 @@ function boot() {
     normalizeRoom,
     hostPeerId,
     lobbyPeerId,
+    lobbySlotIds,
+    isLobbySlotId,
     sharedLobbyId: SHARED_LOBBY_ID,
     joinWithPairedCode,
     requestPair: (peerId, name) => pairing?.requestCode(peerId, name),

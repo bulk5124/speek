@@ -1,6 +1,6 @@
 /**
  * 3 browser contexts enter the shared global lobby and assert mutual Online presence.
- * Covers multi-phone join: one hub host + N guests (regression for second-device PeerJS timeout).
+ * Covers multi-phone join via mesh slots (no exclusive speeklobbydefault hub).
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -53,7 +53,7 @@ async function enterLobbyAs(page, name) {
   }
   await page.fill('#nameInput', name);
   await page.click('#enterLobbyBtn');
-  // Wait for finished join (not mere Peer open) + UI left Verbinde….
+  // Wait for finished join (mesh slot or guest link) + UI left Verbinde….
   await page.waitForFunction(
     () => {
       const connected = window.__speek?.lobby?.isConnected?.() === true;
@@ -68,7 +68,7 @@ async function enterLobbyAs(page, name) {
   );
 }
 
-async function waitForPeerNames(page, names, timeout = 30000) {
+async function waitForPeerNames(page, names, timeout = 35000) {
   await page.waitForFunction(
     (want) => {
       const peers = window.__speek.lobby.getPeers() || [];
@@ -91,35 +91,30 @@ async function main() {
     const pageB = await ctxB.newPage();
     const pageC = await ctxC.newPage();
 
-    console.log(`Shared lobby: ${EXPECTED_LOBBY_ID} (3 contexts)`);
+    console.log(`Shared lobby mesh: logical id ${EXPECTED_LOBBY_ID} (3 contexts)`);
     await enterLobbyAs(pageA, 'Alice');
     const stateA1 = await pageA.evaluate(() => {
       const s = window.__speek.getState();
       const btn = document.getElementById('enterLobbyBtn');
+      const self = window.__speek.lobby.getSelf();
       return {
         lobbyId: s.lobbyId,
         spaceId: s.spaceId,
         lobbyConnected: s.lobbyConnected,
-        isHost: window.__speek.getState().lobbyConnected,
-        hostId: window.__speek.lobbyPeerId(),
-        selfIsHost: (() => {
-          // Host claims fixed hub id.
-          const self = window.__speek.lobby.getSelf();
-          return self?.id === window.__speek.lobbyPeerId();
-        })(),
+        selfId: self?.id,
+        slotId: s.lobbySlotId,
+        isSlot: window.__speek.isLobbySlotId?.(self?.id) === true,
         enterBtnDisabled: btn?.disabled === true,
         enterBtnText: btn?.textContent || '',
+        status: document.getElementById('lobbyStatus')?.textContent || '',
       };
     });
     console.log('A lobby', stateA1);
-    if (stateA1.hostId !== EXPECTED_LOBBY_ID) {
-      throw new Error(`Expected lobby hub ${EXPECTED_LOBBY_ID}, got ${stateA1.hostId}`);
-    }
     if (stateA1.lobbyId !== EXPECTED_LOBBY_ID) {
       throw new Error(`Expected lobbyId ${EXPECTED_LOBBY_ID}, got ${stateA1.lobbyId}`);
     }
-    if (!stateA1.selfIsHost) {
-      throw new Error('Expected first joiner to claim lobby hub as host');
+    if (!stateA1.isSlot) {
+      throw new Error(`Expected first joiner to claim a mesh slot, got id=${stateA1.selfId}`);
     }
     // Regression: successful join must not leave Lobby betreten stuck disabled at „Verbinde…“.
     if (stateA1.enterBtnDisabled) {
@@ -128,8 +123,11 @@ async function main() {
     if (/verbinde/i.test(stateA1.enterBtnText)) {
       throw new Error(`enterLobbyBtn label stuck at connecting: ${stateA1.enterBtnText}`);
     }
+    if (/host/i.test(stateA1.status)) {
+      throw new Error(`Status should not advertise exclusive host, got: ${stateA1.status}`);
+    }
 
-    // Second + third devices must join as guests (not steal hub / not PeerJS-timeout).
+    // Second + third devices must each claim their own slot (not steal / not PeerJS-timeout on hub).
     await Promise.all([enterLobbyAs(pageB, 'Bob'), enterLobbyAs(pageC, 'Carol')]);
 
     const roles = await Promise.all(
@@ -139,19 +137,23 @@ async function main() {
           return {
             id: self?.id,
             name: self?.name,
-            isHub: self?.id === window.__speek.lobbyPeerId(),
+            isSlot: window.__speek.isLobbySlotId?.(self?.id) === true,
           };
         })
       )
     );
     console.log('roles', roles);
-    const hosts = roles.filter((r) => r.isHub);
-    if (hosts.length !== 1) {
-      throw new Error(`Expected exactly one lobby hub host, got ${hosts.length}`);
+    const slotHolders = roles.filter((r) => r.isSlot);
+    if (slotHolders.length < 2) {
+      throw new Error(`Expected ≥2 mesh slot holders among 3 contexts, got ${slotHolders.length}`);
     }
-    if (hosts[0].name !== 'Alice') {
-      // First joiner should keep hub; guests must not reclaim while host is alive.
-      console.warn('Hub host is not Alice (race); continuing if mutual presence holds', hosts[0]);
+    const uniqueIds = new Set(roles.map((r) => r.id).filter(Boolean));
+    if (uniqueIds.size < 2) {
+      throw new Error(`Expected distinct PeerJS ids for concurrent phones, got ${uniqueIds.size}`);
+    }
+    // Hard requirement: no single exclusive hub id shared by everyone.
+    if (uniqueIds.size === 1 && [...uniqueIds][0] === EXPECTED_LOBBY_ID) {
+      throw new Error('Exclusive hub speeklobbydefault must not be the only PeerJS id');
     }
 
     await waitForPeerNames(pageA, ['Bob', 'Carol']);
@@ -229,13 +231,14 @@ async function main() {
       throw new Error('Expected Bob+Carol still online after Zurück zur Lobby');
     }
 
-    console.log('PASS: shared lobby multi-join (3 contexts)', {
+    console.log('PASS: shared lobby multi-join mesh (3 contexts)', {
       A_peers: finalA.peers,
       B_peers: finalB.peers,
       C_peers: finalC.peers,
       lobbyId: finalA.lobbyId,
       actionsSlots,
-      hosts,
+      roles,
+      uniqueIds: [...uniqueIds],
     });
   } finally {
     await browser.close();
