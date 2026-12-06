@@ -144,6 +144,9 @@ const lobby = {
   status: 'online',
 };
 
+/** Peer instance that already has lobby PeerJS listeners (avoid duplicates). */
+let lobbyEventsPeer = null;
+
 /** @type {Map<string, Set<Function>>} */
 const lobbyListeners = new Map();
 
@@ -1213,8 +1216,40 @@ function destroyPeerQuiet(peer) {
   }
 }
 
+/** Peer open / connect budgets — generous for mobile Safari/Chrome + cloud PeerJS. */
+const PEER_OPEN_MS = 15000;
+const LOBBY_HOST_CLAIM_MS = 6000;
+const LOBBY_GUEST_CONNECT_MS = 14000;
+const LOBBY_GUEST_RETRIES = 8;
+
+function isIdUnavailableError(err) {
+  const t = err?.type || '';
+  return t === 'unavailable-id' || t === 'peer-unavailable';
+}
+
+function lobbyJoinError(err) {
+  const t = err?.type || '';
+  const msg = String(err?.message || err || '');
+  if (t === 'timeout' || /timeout/i.test(msg)) {
+    return new Error(
+      'Lobby verbinden fehlgeschlagen (PeerJS Timeout). Bitte erneut tippen — auf dem Handy oft beim 2. Versuch.'
+    );
+  }
+  if (isIdUnavailableError(err) || /nicht erreichbar/i.test(msg)) {
+    return new Error(
+      'Lobby verbinden fehlgeschlagen — Host antwortet nicht. Bitte erneut tippen.'
+    );
+  }
+  if (msg && !/^Lobby verbinden fehlgeschlagen/i.test(msg)) {
+    return new Error(`Lobby verbinden fehlgeschlagen: ${msg}`);
+  }
+  return err instanceof Error
+    ? err
+    : new Error('Lobby verbinden fehlgeschlagen. Bitte erneut tippen.');
+}
+
 /** Wait until PeerJS `open`, or reject on error / timeout (avoids stuck „Verbinde…“). */
-function waitPeerOpen(peer, timeoutMs = 10000) {
+function waitPeerOpen(peer, timeoutMs = PEER_OPEN_MS) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -1347,69 +1382,158 @@ async function createAsHostOrGuest(roomCode, opts = {}) {
   }
 }
 
-async function claimLobbyHost(hostId) {
+async function claimLobbyHost(hostId, timeoutMs = LOBBY_HOST_CLAIM_MS) {
   const hostTry = new Peer(hostId, PEER_OPTS);
   try {
-    const id = await waitPeerOpen(hostTry, 10000);
+    const id = await waitPeerOpen(hostTry, timeoutMs);
     lobby.peer = hostTry;
     lobby.selfId = id;
     lobby.isHost = true;
+    // Accept guests immediately — do not wait for enterLobby UI setup.
+    wireLobbyPeerEvents();
     return true;
   } catch (err) {
     destroyPeerQuiet(hostTry);
-    if (
-      err &&
-      err.type &&
-      err.type !== 'unavailable-id' &&
-      err.type !== 'peer-unavailable' &&
-      err.type !== 'timeout'
-    ) {
+    if (err && !isIdUnavailableError(err) && err.type !== 'timeout') {
       console.warn('Lobby host claim failed, joining as guest', err.type || err);
     }
     return false;
   }
 }
 
+function clearLobbyPeerSession() {
+  lobby.peer = null;
+  lobbyEventsPeer = null;
+  lobby.selfId = null;
+  lobby.isHost = false;
+  for (const [, conn] of lobby.dataCons) {
+    try {
+      conn.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  lobby.dataCons.clear();
+}
+
+/** Guest → hub DataConnection with timeout (mirrors room connectDataToHost). */
+function connectLobbyDataToHost(guest, hostId, timeoutMs = LOBBY_GUEST_CONNECT_MS) {
+  const stale = lobby.dataCons.get(hostId);
+  if (stale) {
+    try {
+      stale.close();
+    } catch {
+      /* ignore */
+    }
+    lobby.dataCons.delete(hostId);
+  }
+
+  const conn = guest.connect(hostId, { reliable: true });
+  attachLobbyDataConn(conn, hostId);
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      const err = new Error('Lobby-Host nicht erreichbar.');
+      err.type = 'timeout';
+      try {
+        conn.close();
+      } catch {
+        /* ignore */
+      }
+      lobby.dataCons.delete(hostId);
+      reject(err);
+    }, timeoutMs);
+    conn.on('open', () => {
+      clearTimeout(t);
+      resolve(conn);
+    });
+    conn.on('error', (e) => {
+      clearTimeout(t);
+      lobby.dataCons.delete(hostId);
+      reject(e);
+    });
+  });
+}
+
+/**
+ * Shared lobby: first device claims hub id `speeklobbydefault`; others join as guests.
+ * Guest path retries (mobile PeerJS / ICE flakes); reclaim only if hub looks gone.
+ */
 async function createLobbyHostOrGuest() {
   const hostId = lobbyPeerId();
   lobby.hostId = hostId;
   lobby.spaceId = SHARED_LOBBY_ID;
 
+  // Fast host claim (unavailable-id usually arrives quickly when hub is taken).
   if (await claimLobbyHost(hostId)) return;
 
   const guest = new Peer(PEER_OPTS);
   try {
-    const id = await waitPeerOpen(guest, 10000);
+    const id = await waitPeerOpen(guest, PEER_OPEN_MS);
     lobby.peer = guest;
     lobby.selfId = id;
     lobby.isHost = false;
+    wireLobbyPeerEvents();
 
-    const conn = guest.connect(hostId, { reliable: true });
-    attachLobbyDataConn(conn, hostId);
+    let lastErr = null;
+    let hubMissing = false;
+    for (let i = 0; i < LOBBY_GUEST_RETRIES; i++) {
+      try {
+        await connectLobbyDataToHost(guest, hostId);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (isIdUnavailableError(err)) {
+          hubMissing = true;
+          break;
+        }
+        await sleep(400 + i * 250);
+      }
+    }
 
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(
-        () => reject(new Error('Lobby nicht erreichbar. Seite neu laden und erneut versuchen.')),
-        12000
-      );
-      conn.on('open', () => {
-        clearTimeout(t);
-        resolve();
-      });
-      conn.on('error', (e) => {
-        clearTimeout(t);
-        reject(e);
-      });
-    });
-  } catch (err) {
-    // Guest path failed (zombie hub / flaky PeerJS): drop guest and try to reclaim host id.
+    // Hub gone / zombie: drop guest and reclaim durable hub id.
     destroyPeerQuiet(guest);
-    lobby.peer = null;
-    lobby.selfId = null;
-    lobby.isHost = false;
-    lobby.dataCons.clear();
-    if (await claimLobbyHost(hostId)) return;
-    throw err;
+    clearLobbyPeerSession();
+    if (hubMissing || lastErr) {
+      if (await claimLobbyHost(hostId, PEER_OPEN_MS)) return;
+    }
+    throw lobbyJoinError(lastErr || new Error('Lobby-Host nicht erreichbar.'));
+  } catch (err) {
+    if (lobby.peer === guest) {
+      destroyPeerQuiet(guest);
+      clearLobbyPeerSession();
+    } else {
+      destroyPeerQuiet(guest);
+    }
+    // Guest peer open failed, or reclaim above threw: one more host claim, then guest again.
+    if (await claimLobbyHost(hostId, PEER_OPEN_MS)) return;
+
+    const guest2 = new Peer(PEER_OPTS);
+    try {
+      const id2 = await waitPeerOpen(guest2, PEER_OPEN_MS);
+      lobby.peer = guest2;
+      lobby.selfId = id2;
+      lobby.isHost = false;
+      wireLobbyPeerEvents();
+      let lastErr2 = null;
+      for (let i = 0; i < LOBBY_GUEST_RETRIES; i++) {
+        try {
+          await connectLobbyDataToHost(guest2, hostId);
+          return;
+        } catch (e2) {
+          lastErr2 = e2;
+          if (isIdUnavailableError(e2)) break;
+          await sleep(500 + i * 300);
+        }
+      }
+      destroyPeerQuiet(guest2);
+      clearLobbyPeerSession();
+      if (await claimLobbyHost(hostId, PEER_OPEN_MS)) return;
+      throw lobbyJoinError(lastErr2 || err);
+    } catch (err2) {
+      destroyPeerQuiet(guest2);
+      clearLobbyPeerSession();
+      throw lobbyJoinError(err2);
+    }
   }
 }
 
@@ -1456,6 +1580,9 @@ function wirePeerEvents() {
 
 function wireLobbyPeerEvents() {
   const peer = lobby.peer;
+  if (!peer || lobbyEventsPeer === peer) return;
+  lobbyEventsPeer = peer;
+
   peer.on('connection', (conn) => {
     attachLobbyDataConn(conn, conn.peer);
     conn.on('open', () => {
@@ -1544,8 +1671,8 @@ async function enterLobby() {
   els.lobbyJoinHint.textContent = 'Lobby über PeerJS…';
 
   try {
+    // createLobbyHostOrGuest wires peer events as soon as the Peer opens (multi-guest race).
     await createLobbyHostOrGuest();
-    wireLobbyPeerEvents();
     startLobbyHeartbeat();
 
     els.lobbyYouName.textContent = name;
@@ -1555,12 +1682,16 @@ async function enterLobby() {
     els.lobbyPanel.classList.remove('hidden');
     // Keep button usable when join panel is shown again (Raumcode / Zurück zur Lobby).
     setEnterLobbyBtn('Lobby betreten', false);
+    els.lobbyJoinHint.textContent =
+      'Name → Online-Liste → „Code anfragen“ oder Raumcode zum Speeken.';
+    els.lobbyJoinHint.classList.remove('warn');
     renderLobbyPeers();
   } catch (err) {
     console.error(err);
     cleanupLobby();
-    setEnterLobbyBtn('Lobby betreten', false);
-    els.lobbyJoinHint.textContent = `Lobby fehlgeschlagen: ${err.message || err}`;
+    setEnterLobbyBtn('Erneut versuchen', false);
+    const friendly = lobbyJoinError(err);
+    els.lobbyJoinHint.textContent = friendly.message || String(friendly);
     els.lobbyJoinHint.classList.add('warn');
   }
 }
@@ -1711,6 +1842,7 @@ function cleanupLobby() {
     }
   }
   lobby.peer = null;
+  lobbyEventsPeer = null;
   lobby.selfId = null;
   lobby.isHost = false;
   lobby.hostId = '';
