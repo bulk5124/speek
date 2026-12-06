@@ -16,7 +16,8 @@
     "test:join": "node scripts/test-join.mjs",
     "test:join-deferred-mic": "node scripts/test-join-deferred-mic.mjs",
     "test:lobby": "node scripts/test-lobby.mjs",
-    "test:pairing": "node scripts/test-pairing.mjs"
+    "test:pairing": "node scripts/test-pairing.mjs",
+    "test:chat-button": "node scripts/test-chat-button-visibility.mjs"
   },
   "devDependencies": {
     "playwright": "^1.49.1"

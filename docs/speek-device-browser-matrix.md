@@ -11,6 +11,7 @@ LAN-only PeerServer (NBPR-22) is optional and must not block this path.
 | `npm run test:join` | Two Chromium contexts, same room code, mutual presence |
 | `npm run test:lobby` | Shared lobby Online list |
 | `npm run test:pairing` | Code anfragen → Annehmen → shared 1:1 room + single host |
+| `npm run test:chat-button` | Mobile viewports: „Code anfragen“ fully inside peer row (≥44×44) |
 | `npm run test:join-deferred-mic` | Join succeeds when `getUserMedia` blocked; unlock banner |
 
 Playwright cannot fully emulate iOS Safari autoplay / gesture rules — use the manual rows below.

@@ -75,6 +75,7 @@ npm run test:join
 npm run test:join-deferred-mic
 npm run test:lobby
 npm run test:pairing
+npm run test:chat-button
 ```
 
 Geräte-/Browser-Matrix (manuell): [`docs/speek-device-browser-matrix.md`](./docs/speek-device-browser-matrix.md).
