@@ -119,6 +119,8 @@ main {
   box-shadow: var(--shadow);
   padding: 1.35rem;
   margin-bottom: 2rem;
+  /* Keep peer action buttons paintable; WebKit otherwise clips overflow with blur */
+  overflow: visible;
 }
 
 .hidden {
@@ -198,7 +200,15 @@ main {
 }
 
 .lobby-list li {
+  /* Always wrap so „Code anfragen“ never sits off-row.
+     WebKit clips overflow when backdrop-filter is on .session — a single-row
+     layout hid the button on phones ≥421px CSS width (e.g. iPhone Pro Max). */
   cursor: default;
+  flex-wrap: wrap;
+  align-items: center;
+  row-gap: 0.55rem;
+  column-gap: 0.85rem;
+  overflow: visible;
 }
 
 .lobby-list li .peer-status {
@@ -208,6 +218,8 @@ main {
   text-transform: uppercase;
   color: var(--accent);
   white-space: nowrap;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .lobby-list li .peer-status.busy {
@@ -216,19 +228,41 @@ main {
 
 .peer-actions {
   display: flex;
+  flex: 1 1 100%;
   flex-shrink: 0;
-  align-items: center;
+  align-items: stretch;
+  justify-content: stretch;
   gap: 0.35rem;
-  min-height: 1.5rem;
+  width: 100%;
+  min-height: 2.75rem;
+  order: 5;
 }
 
+.peer-actions .btn,
 .peer-actions .btn.tiny {
-  padding: 0.55rem 0.75rem;
-  min-height: 2.5rem;
-  font-size: 0.78rem;
-  border-radius: 10px;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0.75rem 1rem;
+  font-size: 0.95rem;
+  font-weight: 700;
+  border-radius: 12px;
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* Stronger affordance than default secondary — primary chat CTA in lobby rows */
+.peer-actions .btn[data-speek-ask-code],
+.peer-actions .btn.speek-ask-code {
+  background: var(--accent);
+  color: #f4fffe;
+}
+
+.peer-actions .btn[data-speek-ask-code]:active,
+.peer-actions .btn.speek-ask-code:active {
+  background: var(--accent-deep);
 }
 
 .modal-backdrop {
@@ -705,16 +739,6 @@ input[type="text"]:focus {
 
   .mode-field {
     grid-template-columns: 1fr;
-  }
-
-  .lobby-list li {
-    flex-wrap: wrap;
-    row-gap: 0.45rem;
-  }
-
-  .peer-actions {
-    width: 100%;
-    justify-content: flex-end;
   }
 
   .modal {

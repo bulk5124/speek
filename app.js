@@ -1016,7 +1016,7 @@ function renderLobbyPeers() {
     statusEl.className = `peer-status${peer.status === 'busy' ? ' busy' : ''}`;
     statusEl.textContent = statusLabel(peer.status);
 
-    // Slot for pairing PR: inject "Code anfragen" into .peer-actions
+    // Slot for pairing: inject "Code anfragen" into .peer-actions (full-width row on mobile)
     const actions = document.createElement('div');
     actions.className = 'peer-actions';
     actions.dataset.peerId = peer.id;
@@ -1030,11 +1030,14 @@ function renderLobbyPeers() {
       device: peer.device,
       status: peer.status || 'online',
     };
-    emitLobby('lobby-peer-actions', {
+    const actionDetail = {
       peer: peerPayload,
       actionsEl: actions,
       spaceId: lobby.spaceId,
-    });
+    };
+    // Direct inject (reliable) + event for any extra lobby action plugins.
+    pairing?.injectAskButton(actionDetail);
+    emitLobby('lobby-peer-actions', actionDetail);
   }
 
   emitLobby('lobby-peers-changed', {

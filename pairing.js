@@ -267,20 +267,29 @@ export function createPairingController(opts) {
   }
 
   function injectAskButton({ peer, actionsEl }) {
-    if (!actionsEl || actionsEl.querySelector('[data-speek-ask-code]')) return;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn secondary tiny';
-    btn.dataset.speekAskCode = '1';
-    btn.textContent = 'Code anfragen';
+    if (!actionsEl || !peer?.id) return;
+    let btn = actionsEl.querySelector('[data-speek-ask-code]');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn speek-ask-code';
+      btn.dataset.speekAskCode = '1';
+      btn.textContent = 'Code anfragen';
+      btn.setAttribute('aria-label', `Code anfragen bei ${peer.name || 'Peer'}`);
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void requestCode(peer.id, peer.name);
+      });
+      actionsEl.append(btn);
+    }
     if (peer.status === 'busy') {
       btn.title = 'Person ist im Gespräch — Anfrage trotzdem möglich';
+    } else {
+      btn.removeAttribute('title');
     }
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      void requestCode(peer.id, peer.name);
-    });
-    actionsEl.append(btn);
+    actionsEl.hidden = false;
+    actionsEl.removeAttribute('hidden');
   }
 
   function bindUi() {
