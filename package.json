@@ -16,6 +16,7 @@
     "test:join": "node scripts/test-join.mjs",
     "test:join-deferred-mic": "node scripts/test-join-deferred-mic.mjs",
     "test:lobby": "node scripts/test-lobby.mjs",
+    "test:lobby-timeout": "node scripts/test-lobby-timeout.mjs",
     "test:pairing": "node scripts/test-pairing.mjs",
     "test:chat-button": "node scripts/test-chat-button-visibility.mjs"
   },
